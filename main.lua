@@ -1,0 +1,2453 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local Lib = loadstring(game:HttpGet("https://raw.githubusercontent.com/neaxusxgod-png/INS-ui/main/uilib.min.lua"))() or INSui
+
+-- ==========================================
+-- SECTION 1: SYSTEM CONTROLLERS & THREAD TERMINATOR
+-- ==========================================
+if _G.SOLAR_Kill then
+    pcall(function() return _G.SOLAR_Kill() end)
+end
+
+local MAIN, Macro, TUNE, OFFSETS, VK, Phases, Controller, controller, controllerR
+local ROD, ROD_KIND, DreambreakerActive, mouseHeld, mouse2Held, KILL
+local tapKey, reliableScreenClick, enableRobloxInput, InstaCatch, WaterWalk, AutoTotem
+local startMacroCycle, stopMacroCycle, clearMacroPhaseCache, macroTick, restoreInstaCatch, fishingMinigameActive, macroHeartbeatConnection
+local playerAddedConnection, playerRemovingConnection
+
+KILL = false
+_G.SOLAR_Kill = function()
+    KILL = true
+    if Macro then Macro.cycleEnabled = false end
+    if type(restoreInstaCatch) == "function" then pcall(restoreInstaCatch, true) end
+    if WaterWalk then WaterWalk.enabled = false; WaterWalk.levelY = nil end
+    if AutoTotem then AutoTotem.enabled = false; AutoTotem.generation = (AutoTotem.generation or 0) + 1 end
+    if macroHeartbeatConnection then pcall(function() macroHeartbeatConnection:Disconnect() end); macroHeartbeatConnection = nil end
+    if playerAddedConnection then pcall(function() playerAddedConnection:Disconnect() end); playerAddedConnection = nil end
+    if playerRemovingConnection then pcall(function() playerRemovingConnection:Disconnect() end); playerRemovingConnection = nil end
+    if mouseHeld and type(mouse1release) == "function" then pcall(mouse1release) end
+    if mouse2Held and type(mouse2release) == "function" then pcall(mouse2release) end
+    mouseHeld, mouse2Held = false, false
+end
+
+-- ==========================================
+-- SECTION 2: INITIALIZATION OF STATES
+-- ==========================================
+MAIN = {
+    auto_cast_enabled = true, cast_mode = "perfect", auto_shake_enabled = true, auto_reel_enabled = true,
+    tracker_mode = "predict", cast_timeout_ms = 15000, pre_cast_delay_ms = 0, post_cast_delay_ms = 150, cast_on_timeout = true,
+    completion_threshold = 99.7, shake_interval_ms = 25, watchdog_enabled = true, watchdog_stall_sec = 12, lullaby_mode = "prismatic",
+    minimum_cast_power = 5, health_check_enabled = true, health_threshold = 30, perfect_tolerance = 0.6,
+}
+
+AutoTotem = {
+    enabled = false,
+    busy = false,
+    generation = 0,
+    dayTotem = "Sundial Totem",
+    nightTotem = "Aurora Totem",
+    lastCycleWasDay = nil,
+    lastUseAt = 0,
+    lastMissingNoticeAt = 0,
+}
+
+Macro = {
+    phase = "OFF", powerPercent = "", progressPercent = "", castThreshold = 96.0, randomThreshold = nil, castWaitTimeoutMs = 15000, fishingEndGraceMs = 100,
+    castStartedAt = 0, castReleasedAt = 0, castBarSeen = false, fishingLostAt = 0, completionReached = false, outcomeResolved = false, fishCaughtCount = 0,
+    fishLostCount = 0, castTimeoutCount = 0, shakingIntervalMs = 25, lastShakedAt = 0, ActivatedUiNav = false, cycleEnabled = false, wdSig = "", wdSignalAt = 0,
+    wdRecoveryAt = 0, wdRecoveryStage = 0, wdRodCheckAt = 0, wdRodStreak = 0, wdRodEquipAt = 0, fhHoldStartedAt = 0, fhMotionAt = 0,
+    fhLastFish = nil, fhLastBar = nil, fhLastProg = nil, completionReachedAt = 0, suppressMinigameUntil = 0, nextCycleAt = 0, tickErrorStreak = 0,
+    shakeStartedAt = 0, shakeSeenAt = 0, reelWaitStartedAt = 0, lowHealthNotified = false,
+    hadMetricsLastTick = false, fishInputReadyAt = 0, startupActive = false, startupStartedAt = 0, startupStartFish = nil, reelBar = nil,
+    fishInst = nil, playerbar = nil, reelVerifiedAt = 0, castChargeLastPct = nil, castChargeMotionAt = 0,
+}
+
+TUNE = {
+    predict = {
+        Kp = 1.25, Ki = 0.06, Kd = 1.85, PdClamp = 34.0, IntegralClamp = 130.0, BarRatioFromSide = 0.6, CenterZoneRatio = 0.05,
+        CenterPulsePeriodS = 0.032, CenterPulseHoldS = 0.012, CenterReleaseBlipS = 0.012, CenterWeakPeriodS = 0.032, CenterWeakHoldS = 0.008,
+        OnThreshold = 7.0, UsePrediction = true, FishPredT = 0.165, BarPredT = 0.028, RightMoveLeadT = 0.085,
+        FishVelAlpha = 0.82, BarVelAlpha = 0.78, PositionAlpha = 0.9, ControlAlpha = 0.94,
+        InputReadyMs = 0, TickMs = 10
+    },
+    hybrid = {
+        EdgeBoundary = 0.1, CloseThreshold = 0.0055, PredictionStrength = 13.0, Resilience = 0.0, EnableHardCorrection = true,
+        Kp = 2.7, Ki = 0.08, Kd = 3.6, PdClamp = 48.0, IntegralClamp = 130.0, BarRatioFromSide = 0.6, CenterZoneRatio = 0.05,
+        CenterPulsePeriodS = 0.016, CenterPulseHoldS = 0.013, CenterReleaseBlipS = 0.006, CenterWeakPeriodS = 0.017, CenterWeakHoldS = 0.01,
+        OnThreshold = 3.5, UsePrediction = false, FishPredT = 0.23, BarPredT = 0.045, RightMoveLeadT = 0.16,
+        HoldAcceleration = 0.62, ReleaseAcceleration = -0.3, MaxVelocity = 1.05, FishVelAlpha = 0.9, BarVelAlpha = 0.86, PositionAlpha = 0.98, ControlAlpha = 0.99
+    },
+    spam = { CloseThreshold = 0.01, DerivativeGain = 0.55, EdgeBoundary = 0.1, NeutralDutyCycle = 0.5, PredictionStrength = 7.5, ProportionalGain = 0.42, Resilience = 0.0, VelocityDamping = 38 }
+}
+
+OFFSETS = {
+    FrameVisible               = 1453,
+    ScreenGuiEnabled           = 1220,
+    FramePositionX             = 1296,
+    FrameSizeX                 = 1328,
+    GuiObjectRotation          = 392,
+}
+
+-- Remote offsets: pulls a community-maintained offsets.hpp and overwrites any
+-- default we can parse from it. This is a third-party domain we don't
+-- control — if it's down or serving stale data, loadOffsetsFromUrl() just
+-- leaves the built-in defaults untouched (never errors the script).
+local OFFSETS_URL = "https://offsets.imtheo.lol/offsets.hpp"
+
+local function parseOffset(source, namespace, field)
+    local block = source:match("namespace%s+" .. namespace .. "%s*{(.-)\n%s*}")
+    if not block then return nil end
+    local value = block:match(field .. "%s*=%s*(0x%x+)") or block:match(field .. "%s*=%s*(%d+)")
+    return value and tonumber(value) or nil
+end
+
+local function loadOffsetsFromUrl()
+    if type(game.HttpGet) ~= "function" then return end
+    local ok, body = pcall(function() return game:HttpGet(OFFSETS_URL) end)
+    if not ok or type(body) ~= "string" or #body == 0 then
+        warn("[SOLAR] Failed to fetch offsets from " .. OFFSETS_URL .. ", using built-in defaults.")
+        return
+    end
+
+    local parsed = {
+        FramePositionX   = parseOffset(body, "GuiObject", "Position"),
+        FrameSizeX       = parseOffset(body, "GuiObject", "Size"),
+        ScreenGuiEnabled = parseOffset(body, "GuiObject", "ScreenGui_Enabled"),
+        FrameVisible     = parseOffset(body, "GuiObject", "Visible"),
+    }
+    local count = 0
+    for key, value in pairs(parsed) do
+        if value then
+            OFFSETS[key] = value
+            count = count + 1
+        end
+    end
+    if count > 0 then
+        print("[SOLAR] Loaded " .. count .. " offset(s) from " .. OFFSETS_URL)
+    else
+        warn("[SOLAR] Offsets fetched but none matched, using built-in defaults.")
+    end
+end
+pcall(loadOffsetsFromUrl)
+
+VK = {
+    Enter = 0x0D,
+    Backslash = 0xDC,
+    Shift = 0x10,
+}
+
+local KNOWN_RODS = {
+    "Pinion's Aria", "Onirifalx", "Wind Elemental", "Tranquility Rod", "Rod Of The Depths", "Rod Of Time", "Flimsy Rod", "Training Rod",
+    "Plastic Rod", "Steady Rod", "Tryhard Rod", "Reinforced Rod", "Phoenix Rod",
+    "Mythical Rod", "No-Life Rod", "Sunken Rod", "Trident Rod",
+    "Kings Rod", "Wisdom Rod", "Toxinburst Rod", "The Lost Rod",
+    "Riptide Rod", "Lucid Rod", "Celestial Rod", "Seasons Rod",
+    "Krampus's Rod", "Precision Rod", "Resourceful Rod", "Toxic Spire Rod",
+    "Gardenkeeper Rod", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
+    "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
+    "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Hades' Soul-Scythe",
+    "Hades Soul-Scythe", "Hades' Soul Scythe"
+}
+
+local LullabyBoxes = {
+    prismatic = { {-10, 10}, {110, 130}, {230, 250} },
+}
+local Pinion = { notesCaught = 0, noteCounted = false, resonanceActive = false }
+local Lullaby = { inside = { false, false, false }, lastClickAt = 0 }
+local Migu = { wasVisible = false, fired = false, fireAt = 0 }
+local Split = { lastClickAt = 0 }
+ROD, ROD_KIND, DreambreakerActive, mouseHeld, mouse2Held = "", "default", false, false, false
+
+-- ==========================================
+-- SECTION 3: CORE UTILITIES & CHARACTER HELPERS
+-- ==========================================
+local function getLP() return Players.LocalPlayer end
+local function getWorkspaceRoot() return Workspace end
+local function getPlayerGui() local lp = getLP() return lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:FindFirstChild("PlayerGui")) end
+
+local function findChild(parent, name)
+    if not parent then return nil end
+    local ok, v = pcall(function() return parent:FindFirstChild(name) end)
+    return ok and v or nil
+end
+
+local function findDesc(root, name, depth)
+    if not root or (depth or 0) > 8 then return nil end
+    local ok, ch = pcall(function() return root:GetChildren() end)
+    if not ok or not ch then return nil end
+    for _, c in ipairs(ch) do if c.Name == name then return c end end
+    for _, c in ipairs(ch) do
+        local d = findDesc(c, name, (depth or 0) + 1)
+        if d then return d end
+    end
+end
+
+local function isDescendantOf(inst, parent)
+    if not inst or not parent then return false end
+    local ok, result = pcall(function() return inst:IsDescendantOf(parent) end)
+    return ok and result == true
+end
+
+local function getCharacterModel() local lp = getLP() if not lp then return nil end local ws = getWorkspaceRoot() return ws and findChild(ws, lp.Name) or lp.Character end
+local function getHotbarGui() local pg = getPlayerGui() if not pg then return nil end local bp = findChild(pg, "backpack") return bp and findChild(bp, "hotbar") or nil end
+
+local function getEquippedToolName()
+    local char = getCharacterModel(); if not char then return "" end
+    local ok, kids = pcall(function() return char:GetChildren() end)
+    if not ok or not kids then return "" end
+    for _, c in ipairs(kids) do if c.ClassName == "Tool" then return c.Name end end
+    return ""
+end
+
+local function isAnythingEquipped() return getEquippedToolName() ~= "" end
+
+-- ==========================================
+-- SECTION 4: SAFE MEMORY PRIMITIVES
+-- ==========================================
+local function instAddr(inst) if not inst then return nil end local ok, a = pcall(function() return inst.Address end) return (ok and a) and tonumber(a) or nil end
+
+local function readMemoryTyped(memType, addr, fallback)
+    if not addr or addr <= 4096 or type(memory_read) ~= "function" then return fallback end
+    local ok, v = pcall(function() return memory_read(memType, addr) end)
+    return (ok and v) or fallback
+end
+
+local function readFloat(addr) return readMemoryTyped("float", addr, 0.0) end
+local function readInt(addr) return readMemoryTyped("int", addr, 0) end
+local function readByte(addr) return readMemoryTyped("byte", addr, 0) end
+
+-- ==========================================
+-- SECTION 5: GUI READERS & POSITION ANALYZERS
+-- ==========================================
+local function readUDim2Offset(frame, baseOffset)
+    local a = instAddr(frame); if not a then return 0, 0, 0, 0 end
+    local b = a + baseOffset
+    return readFloat(b), readInt(b+4), readFloat(b+8), readInt(b+12)
+end
+local function readFramePos(frame) return readUDim2Offset(frame, OFFSETS.FramePositionX) end
+local function readFrameSize(frame) return readUDim2Offset(frame, OFFSETS.FrameSizeX) end
+
+local function readBoolProperty(inst, propertyName, offset)
+    if not inst then return false end
+    local ok, v = pcall(function() return inst[propertyName] end)
+    if ok and type(v) == "boolean" then return v end
+    local a = instAddr(inst); if not a then return true end
+    return readByte(a + offset) ~= 0
+end
+
+local function isScreenGuiEnabled(gui) return readBoolProperty(gui, "Enabled", OFFSETS.ScreenGuiEnabled) end
+local function isGuiVisible(inst) return readBoolProperty(inst, "Visible", OFFSETS.FrameVisible) end
+
+local function readGuiText(inst)
+    if not inst then return "" end
+    local ok, v = pcall(function() return inst.Text end)
+    if ok and type(v) == "string" and v ~= "" then return v end
+    local ok2, v2 = pcall(function() return inst.Value end)
+    return (ok2 and type(v2) == "string") and v2 or ""
+end
+
+local function readAbsCenter(inst)
+    if not inst then return nil end
+    local okP, pos = pcall(function() return inst.AbsolutePosition end)
+    local okS, size = pcall(function() return inst.AbsoluteSize end)
+    if not (okP and pos and okS and size) then return nil end
+    if size.X <= 1 or size.Y <= 1 then return nil end
+    return math.floor(pos.X + size.X / 2 + 0.5), math.floor(pos.Y + size.Y / 2 + 0.5)
+end
+
+-- ==========================================
+-- SECTION 6: INVENTORY & TOOL CONTROL
+-- ==========================================
+local function normalizeRodText(s) s = s or ""; s = s:gsub("\r", "\n"):gsub("<[^>]+>", ""):gsub("<[^>]*$", ""):gsub("[ \t]+", " "):gsub("\n+", "\n") return (s:gsub("^%s*(.-)%s*$", "%1")) end
+
+local function extractPureRodName(text)
+    text = normalizeRodText(text); if text == "" then return "" end
+    for _, r in ipairs(KNOWN_RODS) do if text:find(r, 1, true) then return r end end
+    for line in text:gmatch("[^\n]+") do
+        line = line:gsub("^%s*(.-)%s*$", "%1")
+        if line:lower():find("%f[%w]rod%f[%W]") or line == "Pinion's Aria" then return line end
+    end
+    return ""
+end
+
+local function getHotbarRodName()
+    local hotbar = getHotbarGui(); if not hotbar then return "" end
+    local fallback = ""
+    local ok, kids = pcall(function() return hotbar:GetChildren() end)
+    if not ok or not kids then return "" end
+    for _, slot in ipairs(kids) do
+        if slot.ClassName == "ImageButton" and slot.Name == "ItemTemplate" then
+            local nameInst = findChild(slot, "ItemName")
+            if nameInst then
+                local t = normalizeRodText(readGuiText(nameInst))
+                local pure = extractPureRodName(t)
+                if pure ~= "" then return pure end
+                if t ~= "" and fallback == "" then fallback = t end
+            end
+        end
+    end
+    return fallback
+end
+
+local function isTranquilityRod(t) return (t or ""):lower():find("tranquility", 1, true) ~= nil end
+local function isTryhardRod(t) return (t or ""):lower():find("tryhard rod", 1, true) ~= nil end
+
+local function classifyRod(text)
+    text = (text or ""):lower(); if text == "" then return "default" end
+    if text:find("bellona", 1, true) and text:find("waraxe", 1, true) then return "bellona" end
+    if text:find("masterline",   1, true) then return "masterline" end
+    if text:find("tranquility",  1, true) then return "tranquility" end
+    if text:find("pinion",       1, true) then return "pinion" end
+    if text:find("onirifalx",    1, true) then return "onirifalx" end
+    if text:find("wind elemental", 1, true) then return "wind_elemental" end
+    if text:find("dreambreaker", 1, true) then return "dreambreaker" end
+    if text:find("requiem",      1, true) then return "requiem" end
+    if text:find("splitbranch",  1, true) and text:find("twig", 1, true) then return "splitbranch" end
+    if text:find("migu",         1, true) then return "migu" end
+    if text:find("lullaby",      1, true) then return "lullaby" end
+    if text:find("ruinous",      1, true) then return "ruinous" end
+    if text:find("hades", 1, true) and (text:find("soul-scythe", 1, true) or text:find("soul scythe", 1, true)) then return "hades_soul_scythe" end
+    return "default"
+end
+
+local function toolNameLooksLikeRod(name)
+    name = (name or ""):lower(); if name == "" then return false end
+    if name:find("rod", 1, true) or name:find("oath", 1, true) then return true end
+    for _, r in ipairs(KNOWN_RODS) do
+        if name == r:lower() then return true end
+    end
+    return false
+end
+
+local function equipFishingRod()
+    local player = game.Players.LocalPlayer
+    local char = player and player.Character; if not char then return nil end
+    local held = char:FindFirstChildOfClass("Tool")
+    if held and toolNameLooksLikeRod(held.Name) then return held end
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    if not backpack then return nil end
+    for _, tool in ipairs(backpack:GetChildren()) do
+        if tool:IsA("Tool") and toolNameLooksLikeRod(tool.Name) then
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                local ok = pcall(function() return humanoid:EquipTool(tool) end)
+                if ok then return tool end
+            end
+            return nil
+        end
+    end
+    return nil
+end
+
+local function ensureRodEquipped() return equipFishingRod() ~= nil end
+
+-- ==========================================
+-- SECTION 7: MINIGAME DETECTORS & PINION
+-- ==========================================
+local function getShakeGui()
+    local pg = getPlayerGui(); if not pg then return nil end
+    local gui = findChild(pg, "shakeui")
+    if not gui or not isScreenGuiEnabled(gui) then return nil end
+    return gui
+end
+
+local function shakeButtonInst()
+    local gui = getShakeGui(); if not gui then return nil end
+    local safe = findChild(gui, "safezone") or findDesc(gui, "safezone") or gui
+    local btn  = findChild(safe, "button")  or findDesc(safe, "button")
+    if not btn or not tostring(btn.ClassName):find("Button", 1, true) then return nil end
+    return isGuiVisible(btn) and btn or nil
+end
+
+local function shakeButtonVisible() return shakeButtonInst() ~= nil end
+
+local function resolvePowerBar()
+    local char = getCharacterModel(); if not char then return nil end
+    local hrp  = findChild(char, "HumanoidRootPart"); if not hrp then return nil end
+    local powerGui = findChild(hrp, "power"); if not powerGui then return nil end
+    local queue = { powerGui }
+    while #queue > 0 do
+        local cur = table.remove(queue, 1)
+        local ok, children = pcall(function() return cur:GetChildren() end)
+        if ok and children then
+            for _, c in ipairs(children) do
+                if c.Name == "bar" and c.ClassName == "Frame" then return c end
+                table.insert(queue, c)
+            end
+        end
+    end
+    return nil
+end
+
+local function readPowerBarPercent(frame)
+    local a = instAddr(frame); if not a then return nil end
+    local scaleY = readFloat(a + OFFSETS.FrameSizeX + 0x8)
+    if scaleY ~= scaleY or scaleY < -0.05 or scaleY > 1.5 then return nil end
+    return math.max(0.0, math.min(100.0, scaleY * 100.0))
+end
+
+local function getReelGui()
+    local pg = getPlayerGui(); if not pg then return nil end
+    return findChild(pg, "reel")
+end
+
+local function reelGuiVisible(reel)
+    reel = reel or getReelGui()
+    return reel and isScreenGuiEnabled(reel) or false
+end
+
+local function getReelProgressContext()
+    local reel = getReelGui(); if not reel then return nil end
+    local controlBar = Macro.reelBar
+    if not isDescendantOf(controlBar, reel) then controlBar = findChild(reel, "bar") end
+    if not controlBar then return nil end
+    local progressFrame = findChild(controlBar, "progress"); if not progressFrame then return nil end
+    local progressBar   = findChild(progressFrame, "bar");   if not progressBar then return nil end
+    return { reel = reel, controlBar = controlBar, progressBar = progressBar }
+end
+
+local function readProgressBarPercent(frame) local x = readFrameSize(frame); if x ~= x or x < -0.05 or x > 1.5 then return nil end return math.max(0.0, math.min(100.0, x * 100.0)) end
+
+local function getTranquilityGui() local pg = getPlayerGui() return pg and findChild(pg, "TranquilityRodRhythmGame") or nil end
+local function getTranquilityRoot() local g = getTranquilityGui() return g and findChild(g, "RhythmGame") or nil end
+local function getTranquilityLaneContainer(root) root = root or getTranquilityRoot() return root and findChild(root, "LaneContainer") or nil end
+local function getTranquilityHealthFill(root) root = root or getTranquilityRoot(); if not root then return nil end local hb = findChild(root, "HealthBar") return hb and findChild(hb, "Fill") or nil end
+local function readTranquilityProgressPercent(root) local fill = getTranquilityHealthFill(root); return fill and readProgressBarPercent(fill) or nil end
+local function readNotePosition(frame) local x, ox, y, oy = readFramePos(frame) return { sx = x, ox = ox, sy = y, oy = oy } end
+local function getFishingCompletionPercent() local ctx = getReelProgressContext(); return (ctx and ctx.progressBar) and readProgressBarPercent(ctx.progressBar) or nil end
+
+local function getReelBarContext()
+    local reel = getReelGui()
+    if not reel or not isScreenGuiEnabled(reel) then
+        Macro.reelBar = nil; Macro.fishInst = nil; Macro.playerbar = nil
+        Macro.reelVerifiedAt = 0
+        return nil
+    end
+    if Macro.reelBar and Macro.fishInst and Macro.playerbar then
+        local nowMs = tick() * 1000
+        if nowMs - Macro.reelVerifiedAt >= 500 then
+            local ok, cacheValid = pcall(function()
+                return Macro.reelBar.Name == "bar"
+                    and Macro.fishInst.Name == "fish"
+                    and Macro.playerbar.Name == "playerbar"
+                    and isDescendantOf(Macro.reelBar, reel)
+                    and isDescendantOf(Macro.fishInst, Macro.reelBar)
+                    and isDescendantOf(Macro.playerbar, Macro.reelBar)
+            end)
+            if ok and cacheValid then
+                Macro.reelVerifiedAt = nowMs
+            else
+                Macro.reelBar = nil; Macro.fishInst = nil; Macro.playerbar = nil
+            end
+        end
+        if Macro.reelBar then
+            return { bar = Macro.reelBar, fish = Macro.fishInst, playerbar = Macro.playerbar }
+        end
+    end
+    local barFrame = findChild(reel, "bar"); if not barFrame then return nil end
+    Macro.reelBar   = barFrame
+    Macro.fishInst  = findChild(barFrame, "fish")
+    Macro.playerbar = findChild(barFrame, "playerbar")
+    if not (Macro.fishInst and Macro.playerbar) then
+        Macro.reelBar = nil; return nil
+    end
+    Macro.reelVerifiedAt = tick() * 1000
+    return { bar = barFrame, fish = Macro.fishInst, playerbar = Macro.playerbar }
+end
+
+local function hasActiveFishingContext(ctx)
+    ctx = ctx or getReelBarContext()
+    return ctx and ctx.fish and ctx.playerbar and true or false
+end
+
+local function reelMetricsSane(ctx)
+    if not ctx or not ctx.fish or not ctx.playerbar then return false end
+    if not isGuiVisible(ctx.fish) or not isGuiVisible(ctx.playerbar) then return false end
+    local fw = readFrameSize(ctx.fish)
+    local fc = (readFramePos(ctx.fish)) + fw / 2.0
+    local bc = (readFramePos(ctx.playerbar))
+    local bw = (readFrameSize(ctx.playerbar))
+    if fc ~= fc or fc < -0.5 or fc > 1.5 then return false end
+    if bc ~= bc or bc < -0.5 or bc > 1.5 then return false end
+    if fw ~= fw or fw < 0.001 or fw > 1.0 then return false end
+    if bw ~= bw or bw < 0.001 or bw > 1.0 then return false end
+    return true
+end
+
+local function getAllReelContexts()
+    local pg = getPlayerGui(); if not pg then return {} end
+    local out = {}
+    local ok, kids = pcall(function() return pg:GetChildren() end)
+    if not ok or not kids then return out end
+    for _, ch in ipairs(kids) do
+        if ch.Name == "reel" and isScreenGuiEnabled(ch) then
+            local bar = findChild(ch, "bar")
+            if bar and isGuiVisible(bar) then
+                local fish = findChild(bar, "fish")
+                local pbar = findChild(bar, "playerbar")
+                if fish and pbar and isGuiVisible(fish) and isGuiVisible(pbar) then
+                    local x = 0
+                    local okP, pos = pcall(function() return bar.AbsolutePosition end)
+                    if okP and pos then x = pos.X end
+                    table.insert(out, { bar = bar, fish = fish, playerbar = pbar, x = x })
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.x < b.x end)
+    return out
+end
+
+local function handleMiguShift()
+    if ROD_KIND ~= "migu" then
+        Migu.wasVisible = false; Migu.fired = false; Migu.fireAt = 0
+        return
+    end
+    local reel = getReelGui()
+    local ca = reel and findChild(reel, "counterAttack") or nil
+    local visible = (ca and isGuiVisible(ca)) and true or false
+    local now = tick() * 1000
+    if visible and not Migu.wasVisible then
+        Migu.wasVisible = true; Migu.fired = false; Migu.fireAt = now + 480
+        return
+    end
+    if (not visible) and Migu.wasVisible then
+        Migu.wasVisible = false; Migu.fired = false; Migu.fireAt = 0
+        return
+    end
+    if not visible then return end
+    if (not Migu.fired) and Migu.fireAt ~= 0 and now >= Migu.fireAt then
+        tapKey(VK.Shift, 30)
+        Migu.fired = true
+    end
+end
+
+local function findSplitbranchTarget()
+    local pg = getPlayerGui(); if not pg then return nil end
+    local fs = findChild(pg, "FishSelection"); if not fs then return nil end
+    local queue = { fs }
+    while #queue > 0 do
+        local cur = table.remove(queue, 1)
+        if cur.ClassName:find("Button", 1, true) and isGuiVisible(cur) then
+            local ok, desc = pcall(function() return cur:GetDescendants() end)
+            if ok and desc then
+                for _, d in ipairs(desc) do
+                    if d.ClassName:find("Text", 1, true) then
+                        local t = (readGuiText(d) or ""):gsub("%s+", "")
+                        if t ~= "" then return cur end
+                    end
+                end
+            end
+        end
+        local ok2, ch = pcall(function() return cur:GetChildren() end)
+        if ok2 and ch then for _, c in ipairs(ch) do table.insert(queue, c) end end
+    end
+    return nil
+end
+
+local function handleSplitbranch()
+    if ROD_KIND ~= "splitbranch" then return end
+    local now = tick() * 1000
+    if now - Split.lastClickAt < 700 then return end
+    local target = findSplitbranchTarget(); if not target then return end
+    local cx, cy = readAbsCenter(target); if not cx then return end
+    reliableScreenClick(cx, cy)
+    Split.lastClickAt = now
+end
+
+local function readRotation(inst)
+    local a = instAddr(inst); if not a then return nil end
+    local ok, v = pcall(function() return memory_read("float", a + OFFSETS.GuiObjectRotation) end)
+    return (ok and type(v) == "number") and v or nil
+end
+
+local function getMetronomeTicker()
+    local reel = getReelGui();            if not reel then return nil end
+    local bar = findChild(reel, "bar");   if not bar then return nil end
+    local det = findChild(bar, "Details");if not det then return nil end
+    local met = findChild(det, "Metronome"); if not met then return nil end
+    return findChild(met, "Ticker")
+end
+
+local function handleLullaby()
+    local ticker = getMetronomeTicker()
+    if not ticker then
+        Lullaby.inside[1] = false; Lullaby.inside[2] = false; Lullaby.inside[3] = false
+        return
+    end
+    local r = readRotation(ticker); if not r then return end
+    local boxes = LullabyBoxes[MAIN.lullaby_mode] or LullabyBoxes.prismatic
+    local now = tick() * 1000
+    for i = 1, 3 do
+        local b = boxes[i]
+        if b then
+            local inside = (r >= b[1] and r <= b[2])
+            if inside and not Lullaby.inside[i] and (now - Lullaby.lastClickAt) >= 90 then
+                mouse1press(); task.wait(0.03); mouse1release()
+                Lullaby.lastClickAt = tick() * 1000
+            end
+            Lullaby.inside[i] = inside
+        else
+            Lullaby.inside[i] = false
+        end
+    end
+end
+
+-- ==========================================
+-- SECTION 8: PERIPHERAL & DIRECT EMULATORS
+-- ==========================================
+tapKey = function(vk, holdMs)
+    if type(keypress) == "function" and type(keyrelease) == "function" then
+        local pressOk = pcall(function() return keypress(vk) end)
+        task.wait((holdMs or 30) / 1000)
+        local releaseOk = pcall(function() return keyrelease(vk) end)
+        return pressOk and releaseOk
+    end
+    return false
+end
+
+local function sendEnter() return tapKey(VK.Enter, 20) end
+local function activateUiNav() tapKey(VK.Backslash, 20) end
+
+local function holdMouse(force)
+    if mouseHeld then return end
+    if type(mouse1press) == "function" then
+        local ok = pcall(mouse1press)
+        if ok then mouseHeld = true end
+    end
+end
+
+local function releaseMouse(force)
+    if not mouseHeld then return end
+    if type(mouse1release) == "function" then
+        local ok = pcall(mouse1release)
+        if ok then mouseHeld = false end
+    end
+end
+
+local function holdMouse2()
+    if not mouse2Held and type(mouse2press) == "function" then
+        local ok = pcall(mouse2press)
+        if ok then mouse2Held = true end
+    end
+end
+
+local function releaseMouse2()
+    if mouse2Held and type(mouse2release) == "function" then
+        local ok = pcall(mouse2release)
+        if ok then mouse2Held = false end
+    end
+end
+
+local function clickOnce()
+    if type(mouse1click) == "function" then
+        pcall(mouse1click)
+    elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+        pcall(mouse1press)
+        task.wait(0.04)
+        pcall(mouse1release)
+    end
+end
+
+reliableScreenClick = function(x, y)
+    if type(mousemoveabs) == "function" then
+        pcall(function() return mousemoveabs(math.floor(x + 0.5), math.floor(y + 0.5)) end)
+    end
+    task.wait(0.03)
+    clickOnce()
+end
+
+local function triggerShake(button)
+    if sendEnter() then return true end
+    local x, y = readAbsCenter(button)
+    if x and y then
+        reliableScreenClick(x, y)
+        return true
+    else
+        return false
+    end
+end
+
+local function forceReequipFishingRod()
+    releaseMouse(true)
+    releaseMouse2()
+    local player = getLP()
+    local character = player and player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        pcall(function() return humanoid:UnequipTools() end)
+        task.wait(0.15)
+    end
+    return equipFishingRod()
+end
+
+local AVAILABLE_TOTEMS = {
+    "None", "Sundial Totem", "Meteor Totem", "Smokescreen Totem",
+    "Windset Totem", "Tempest Totem", "Eclipse Totem", "Avalanche Totem",
+    "Aurora Totem", "Starfall Totem", "Cursed Storm Totem", "Blue Moon Totem",
+    "Blizzard Totem", "Frost Moon Totem", "Poseidon's Wrath Totem",
+    "Zeus's Storm Totem", "Clear Cast Totem",
+}
+
+local HOTBAR_NUMBER_KEYS = {
+    [1] = 0x31, [2] = 0x32, [3] = 0x33, [4] = 0x34, [5] = 0x35,
+    [6] = 0x36, [7] = 0x37, [8] = 0x38, [9] = 0x39,
+}
+
+local function getGameClock()
+    local ok, hour, label = pcall(function()
+        local world = findChild(ReplicatedStorage, "world")
+        local cycle = world and findChild(world, "cycle")
+        if cycle then
+            local cycleText = readGuiText(cycle):lower()
+            if cycleText == "day" then return 12, "Day" end
+            if cycleText == "night" then return 0, "Night" end
+        end
+        local clockTime = Lighting.ClockTime
+        if type(clockTime) == "number" then
+            local h = math.floor(clockTime)
+            local m = math.floor((clockTime - h) * 60)
+            return clockTime, string.format("%02d:%02d", h, m)
+        end
+        local timeOfDay = Lighting.TimeOfDay
+        if type(timeOfDay) == "string" and timeOfDay ~= "" then
+            local h, m = timeOfDay:match("^(%d+):(%d+)")
+            if h then return tonumber(h) + (tonumber(m) or 0) / 60, string.format("%02d:%02d", h, m) end
+        end
+        local minutes = Lighting:GetMinutesAfterMidnight()
+        if type(minutes) == "number" then return minutes / 60, tostring(minutes) end
+        return nil, "Unknown"
+    end)
+    if ok and hour ~= nil then return hour, label end
+    return nil, "Unknown"
+end
+
+local function isDaytime()
+    local hour = getGameClock()
+    if hour == nil then return true end
+    return hour >= 6 and hour < 18
+end
+
+local function totemSearchToken(totemName)
+    return normalizeRodText(totemName or ""):gsub(" [Tt]otem", ""):lower()
+end
+
+local function isMatchingTotemName(itemName, totemName)
+    local token = totemSearchToken(totemName)
+    local item = normalizeRodText(itemName or ""):lower()
+    return token ~= "" and item:find(token, 1, true) ~= nil
+end
+
+local function findTotemToolIn(parent, totemName)
+    if not parent then return nil end
+    local ok, children = pcall(function() return parent:GetChildren() end)
+    if not ok or not children then return nil end
+    for _, child in ipairs(children) do
+        if child.ClassName == "Tool" and isMatchingTotemName(child.Name, totemName) then return child end
+    end
+    return nil
+end
+
+local function findTotemTool(totemName)
+    local player = getLP()
+    local character = getCharacterModel()
+    local equipped = findTotemToolIn(character, totemName)
+    if equipped then return equipped, true end
+    local backpack = player and player:FindFirstChildOfClass("Backpack") or nil
+    return findTotemToolIn(backpack, totemName), false
+end
+
+local function findTotemHotbarSlot(totemName)
+    if not totemName or totemName == "None" then return nil end
+    local hotbar = getHotbarGui(); if not hotbar then return nil end
+    local ok, children = pcall(function() return hotbar:GetChildren() end)
+    if not ok or not children then return nil end
+
+    local buttons = {}
+    for order, button in ipairs(children) do
+        if button.ClassName == "ImageButton" and button.Name == "ItemTemplate" then
+            local visible = true
+            pcall(function() visible = button.Visible ~= false end)
+            if visible then
+                local entry = { button = button, fallback = order, x = 0, y = 0, hasPosition = false, layout = order }
+                pcall(function()
+                    local position = button.AbsolutePosition
+                    entry.x, entry.y, entry.hasPosition = position.X, position.Y, true
+                end)
+                pcall(function()
+                    if type(button.LayoutOrder) == "number" then entry.layout = button.LayoutOrder end
+                end)
+                buttons[#buttons + 1] = entry
+            end
+        end
+    end
+
+    table.sort(buttons, function(a, b)
+        if a.hasPosition and b.hasPosition and (a.x ~= b.x or a.y ~= b.y) then
+            if math.abs(a.y - b.y) > 4 then return a.y < b.y end
+            return a.x < b.x
+        end
+        if a.layout ~= b.layout then return a.layout < b.layout end
+        return a.fallback < b.fallback
+    end)
+
+    for slot, entry in ipairs(buttons) do
+        local label = findChild(entry.button, "ItemName")
+        if isMatchingTotemName(readGuiText(label), totemName) then return slot end
+    end
+    return nil
+end
+
+local function useAutoTotem(totemName)
+    if not totemName or totemName == "None" then return false, "No totem selected" end
+    local slot = findTotemHotbarSlot(totemName)
+    local key = slot and HOTBAR_NUMBER_KEYS[slot] or nil
+    local tool = findTotemTool(totemName)
+    if not key and not tool then return false, totemName .. " was not found in the hotbar or Backpack" end
+    if type(mouse1press) ~= "function" or type(mouse1release) ~= "function" then return false, "Mouse input is unavailable" end
+
+    local wasMacroEnabled = Macro and Macro.cycleEnabled == true
+    AutoTotem.busy = true
+    releaseMouse(true)
+    releaseMouse2()
+    if wasMacroEnabled and type(stopMacroCycle) == "function" then stopMacroCycle("OFF") end
+    task.wait(0.5)
+
+    local ok, err = pcall(function()
+        enableRobloxInput()
+        local equippedTool = findTotemToolIn(getCharacterModel(), totemName)
+        if not equippedTool and key and type(keypress) == "function" and type(keyrelease) == "function" then
+            if not tapKey(key, 150) then error("could not equip hotbar slot " .. tostring(slot)) end
+            task.wait(0.45)
+            equippedTool = findTotemToolIn(getCharacterModel(), totemName)
+        end
+        if not equippedTool then
+            local backpackTool = findTotemToolIn(getLP() and getLP():FindFirstChildOfClass("Backpack"), totemName)
+            local character = getCharacterModel()
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            if backpackTool and humanoid then
+                humanoid:EquipTool(backpackTool)
+                task.wait(0.35)
+                equippedTool = findTotemToolIn(getCharacterModel(), totemName)
+            end
+        end
+        if not equippedTool then
+            error(totemName .. " did not equip" .. (slot and (" from slot " .. tostring(slot)) or ""))
+        end
+        mouse1press()
+        task.wait(0.15)
+        mouse1release()
+        task.wait(2.0)
+    end)
+    pcall(mouse1release)
+    local rodEquipped = true
+    if wasMacroEnabled then rodEquipped = equipFishingRod() ~= nil end
+    AutoTotem.busy = false
+
+    if wasMacroEnabled and Macro.cycleEnabled and type(startMacroCycle) == "function" then
+        startMacroCycle(false, false)
+    end
+    if not ok then return false, tostring(err) end
+    AutoTotem.lastUseAt = os.clock()
+    if wasMacroEnabled and not rodEquipped then
+        Lib:Notify("Auto Totem", "Totem used, but the fishing rod could not be re-equipped.", 4, "warning")
+    end
+    return true
+end
+
+local function startAutoTotemThread()
+    AutoTotem.generation = AutoTotem.generation + 1
+    local generation = AutoTotem.generation
+    task.spawn(function()
+        while not KILL and AutoTotem.enabled and generation == AutoTotem.generation do
+            local day = isDaytime()
+            if AutoTotem.lastCycleWasDay == nil or AutoTotem.lastCycleWasDay ~= day then
+                local selected = day and AutoTotem.dayTotem or AutoTotem.nightTotem
+                if not selected or selected == "None" then
+                    AutoTotem.lastCycleWasDay = day
+                else
+                    local used, reason = useAutoTotem(selected)
+                    if used then
+                        AutoTotem.lastCycleWasDay = day
+                        Lib:Notify("Auto Totem", selected .. " used for the " .. (day and "day" or "night") .. " cycle.", 3, "success")
+                    elseif os.clock() - AutoTotem.lastMissingNoticeAt >= 20 then
+                        AutoTotem.lastMissingNoticeAt = os.clock()
+                        Lib:Notify("Auto Totem", reason or (selected .. " could not be used."), 4, "warning")
+                    end
+                end
+            end
+            task.wait(5)
+        end
+    end)
+end
+
+local function robloxActive()
+    if type(isrbxactive) ~= "function" then return true end
+    local ok, v = pcall(function() return isrbxactive() end)
+    return (not ok) or (v ~= false)
+end
+
+enableRobloxInput = function()
+    if type(setrobloxinput) == "function" then
+        pcall(function() return setrobloxinput(true) end)
+    end
+end
+
+WaterWalk = {
+    enabled = false,
+    levelY = nil,
+    heightOffset = 2.0,
+}
+
+local function captureWaterWalkLevel()
+    local character = getCharacterModel()
+    local root = findChild(character, "HumanoidRootPart")
+    if not root then return false end
+    local ok, position = pcall(function() return root.Position end)
+    if not ok or not position then return false end
+    WaterWalk.levelY = position.Y + WaterWalk.heightOffset
+    return true
+end
+
+task.spawn(function()
+    while not KILL do
+        if WaterWalk.enabled and robloxActive() then
+            if WaterWalk.levelY == nil then captureWaterWalkLevel() end
+            local character = getCharacterModel()
+            local root = findChild(character, "HumanoidRootPart")
+            if root and WaterWalk.levelY then
+                pcall(function()
+                    local position = root.Position
+                    local velocity = root.AssemblyLinearVelocity
+                    if position.Y <= WaterWalk.levelY + 0.15 and velocity.Y <= 0 then
+                        root.Position = Vector3.new(position.X, WaterWalk.levelY, position.Z)
+                        root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+                    end
+                end)
+            end
+        end
+        task.wait(WaterWalk.enabled and 0.01 or 0.10)
+    end
+end)
+
+local function clampn(v, lo, hi) if v < lo then return lo elseif v > hi then return hi else return v end end
+local function posmod(v, m) m = math.max(0.001, m); local r = v % m return r < 0 and r + m or r end
+
+local function getNoteContainer() local ctx = getReelBarContext() return (ctx and ctx.bar) and findChild(ctx.bar, "noteContainer") or nil end
+
+local function getActiveNoteTarget()
+    local nc = getNoteContainer(); if not nc then return nil end
+    local best, bestY = nil, -999999.0
+    for _, nm in ipairs({"note1", "note2"}) do
+        local n = findChild(nc, nm)
+        if n then
+            local p = readNotePosition(n)
+            if p.sy <= 0.55 and p.sy >= -30 and p.sy > bestY then bestY = p.sy; best = { sx = p.sx, sy = p.sy } end
+        end
+    end
+    return best
+end
+
+local function pinionAdjust(fishCenter, barCenter, barWidth)
+    local note = getActiveNoteTarget(); if not note or note.sy < -19.5 then return fishCenter end
+    if not Pinion.noteCounted and note.sy >= -0.8 and note.sy <= 0.53 then
+        local hw = barWidth / 2
+        if note.sx >= barCenter - hw - 0.1 and note.sx <= barCenter + hw + 0.1 then
+            Pinion.noteCounted = true; Pinion.notesCaught = Pinion.notesCaught + 1
+        else
+            Pinion.noteCounted = true; Pinion.notesCaught = 0; Pinion.resonanceActive = false
+        end
+    end
+    if note.sy < -8 then Pinion.noteCounted = false end
+    if Pinion.notesCaught >= 7 then Pinion.resonanceActive = true end
+    if Pinion.resonanceActive then return note.sx end
+    return (math.abs(note.sx - fishCenter) > barWidth) and note.sx or (fishCenter + note.sx) / 2
+end
+
+-- GuiObject.AnchorPoint isn't documented for Matcha; read it defensively and
+-- assume center-anchored (0.5) when it's unavailable, since that's how the
+-- reel's fish/playerbar frames are laid out.
+local function anchorX(inst)
+    local ok, ap = pcall(function() return inst.AnchorPoint end)
+    if ok and ap then
+        local okX, ax = pcall(function() return ap.X end)
+        if okX and type(ax) == "number" and ax == ax then
+            return ax
+        end
+    end
+    return 0.5
+end
+
+-- Fish/bar center + bar width, normalized 0-1 across ctx.bar's width.
+-- AbsolutePosition/AbsoluteSize are documented Matcha properties and reflect
+-- the real on-screen layout, so they're tried first. Matcha can return them
+-- zeroed for some frames; the raw UDim2 scale read via memory offsets is the
+-- fallback for those cases.
+local function readNormalizedReelMetrics(ctx)
+    if not ctx or not ctx.bar or not ctx.fish or not ctx.playerbar then
+        return nil
+    end
+
+    local okB, barPos = pcall(function() return ctx.bar.AbsolutePosition end)
+    local okB2, barSize = pcall(function() return ctx.bar.AbsoluteSize end)
+    local okF, fishPos = pcall(function() return ctx.fish.AbsolutePosition end)
+    local okF2, fishSize = pcall(function() return ctx.fish.AbsoluteSize end)
+    local okP, playerPos = pcall(function() return ctx.playerbar.AbsolutePosition end)
+    local okP2, playerSize = pcall(function() return ctx.playerbar.AbsoluteSize end)
+
+    if okB and okB2 and okF and okF2 and okP and okP2
+        and barPos and barSize and fishPos and fishSize and playerPos and playerSize
+        and barSize.X > 1
+    then
+        local fishCenter = ((fishPos.X + fishSize.X * 0.5) - barPos.X) / barSize.X
+        local barCenter = ((playerPos.X + playerSize.X * 0.5) - barPos.X) / barSize.X
+        local barWidth = playerSize.X / barSize.X
+        if fishCenter == fishCenter and barCenter == barCenter and barWidth == barWidth and barWidth > 0 then
+            return fishCenter, barCenter, barWidth
+        end
+    end
+
+    local fishPX = readFramePos(ctx.fish)
+    local fishSX = readFrameSize(ctx.fish)
+    local playerPX = readFramePos(ctx.playerbar)
+    local playerSX = readFrameSize(ctx.playerbar)
+    if fishPX ~= fishPX or fishSX ~= fishSX or playerPX ~= playerPX or playerSX ~= playerSX then
+        return nil
+    end
+    local fishCenter = fishPX + ((0.5 - anchorX(ctx.fish)) * fishSX)
+    local barCenter = playerPX + ((0.5 - anchorX(ctx.playerbar)) * playerSX)
+    local barWidth = playerSX
+    if barWidth <= 0 then
+        return nil
+    end
+    return fishCenter, barCenter, barWidth
+end
+
+Controller = {}
+Controller.__index = Controller
+Controller.new = function()
+    return setmetatable({
+        lastPlayerbarPos = nil, lastFishPos = nil, pwmAccumulator = 0.0, button = "lmb", hasLastFrame = false, lastTime = 0.0, prevFishX = 0.0,
+        prevBarCenter = 0.0, fishVelEma = 0.0, barVelEma = 0.0, smoothFishX = 0.0, smoothBarCenter = 0.0, smoothControl = 0.0, errorIntegral = 0.0,
+        centerPulseReleaseUntil = 0.0, wasInStableZone = false, stableHybridUntil = 0.0, trackingWarmupUntil = 0.0, lastBarRaw = nil,
+        lastDirectFish = nil,
+        obsFish = nil, obsBar = nil,
+    }, Controller)
+end
+
+Controller.Reset = function(self)
+    self.lastPlayerbarPos = nil
+    self.lastFishPos = nil
+    self.pwmAccumulator = 0.0
+    self.hasLastFrame = false
+    self.lastTime = 0.0
+    self.prevFishX = 0.0
+    self.prevBarCenter = 0.0
+    self.fishVelEma = 0.0
+    self.barVelEma = 0.0
+    self.smoothFishX = 0.0
+    self.smoothBarCenter = 0.0
+    self.smoothControl = 0.0
+    self.errorIntegral = 0.0
+    self.centerPulseReleaseUntil = 0.0
+    self.wasInStableZone = false
+    self.stableHybridUntil = 0.0
+    self.trackingWarmupUntil = os.clock() + 0.2
+    self.lastBarRaw = nil
+    self.lastDirectFish = nil
+    self.obsFish = nil
+    self.obsBar = nil
+end
+
+Controller.GetFishPosition = function(self, ctx)
+    ctx = ctx or getReelBarContext(); if not ctx then return nil end
+    local fishCenter, barCenter, barWidth = readNormalizedReelMetrics(ctx)
+    if not fishCenter then return nil end
+    if ROD_KIND == "pinion" then
+        fishCenter = pinionAdjust(fishCenter, barCenter, math.max(0.001, barWidth))
+    end
+    return fishCenter
+end
+
+Controller.GetPlayerbarPosition = function(self, ctx)
+    ctx = ctx or getReelBarContext()
+    local _, barCenter = readNormalizedReelMetrics(ctx)
+    return barCenter
+end
+Controller.IsInverted = function(self) if not DreambreakerActive then return false end local p = getFishingCompletionPercent() return p and p >= 40.0 or false end
+
+Controller.Hold = function(self)
+    local inv = self:IsInverted()
+    if self.button == "rmb" then if inv then releaseMouse2() else holdMouse2() end else if inv then releaseMouse() else holdMouse() end end
+end
+
+Controller.Release = function(self)
+    local inv = self:IsInverted()
+    if self.button == "rmb" then if inv then holdMouse2() else releaseMouse2() end else if inv then holdMouse() else releaseMouse() end end
+end
+
+-- Method 2 deliberately bypasses rod-specific inversion and reads the same raw
+-- UDim2 scale values used by the discovered script.
+Controller.SpamHold = function(self)
+    if self.button == "rmb" then holdMouse2() else holdMouse() end
+end
+
+Controller.SpamRelease = function(self)
+    if self.button == "rmb" then releaseMouse2() else releaseMouse() end
+end
+
+Controller.GetSpamPositions = function(self, ctx)
+    ctx = ctx or getReelBarContext()
+    if not (ctx and ctx.fish and ctx.playerbar) then return nil end
+    local fishPosition = readFramePos(ctx.fish)
+    local fishSize = readFrameSize(ctx.fish)
+    local playerbarPosition = readFramePos(ctx.playerbar)
+    local function finite(value)
+        return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+    end
+    if not (finite(fishPosition) and finite(fishSize) and finite(playerbarPosition)) then return nil end
+    return fishPosition + fishSize * 0.5, playerbarPosition
+end
+
+Controller.UpdateSpam = function(self, ctx)
+    local fishPos, playerbarPos = self:GetSpamPositions(ctx)
+    if not (fishPos and playerbarPos) then self:SpamRelease(); return end
+    self.obsFish, self.obsBar = fishPos, playerbarPos
+    if self.lastPlayerbarPos == nil then self.lastPlayerbarPos = playerbarPos end
+    if self.lastFishPos == nil then self.lastFishPos = fishPos end
+    local playerbarVel = playerbarPos - self.lastPlayerbarPos
+    local fishVel = fishPos - self.lastFishPos
+    self.lastPlayerbarPos, self.lastFishPos = playerbarPos, fishPos
+    local err, edge = fishPos - playerbarPos, TUNE.spam.EdgeBoundary
+    if playerbarPos < edge then self:SpamHold(); return elseif playerbarPos > 1 - edge then self:SpamRelease(); return end
+    local predicted = playerbarPos + (playerbarVel * (TUNE.spam.PredictionStrength * (1.0 - TUNE.spam.Resilience)))
+    local predictedErr, close = fishPos - predicted, TUNE.spam.CloseThreshold
+    local remaining = math.max(0.0, math.abs(err) - close)
+    local brake = math.abs(playerbarVel) * 8
+    local needsPreSlow = (err * playerbarVel) > 0 and (brake >= remaining)
+    if math.abs(err) > close and (err * predictedErr) > 0 then
+        if err > 0 then self:SpamHold() else self:SpamRelease() end
+        return
+    end
+    local neutral, targetDuty = TUNE.spam.NeutralDutyCycle
+    if needsPreSlow and brake > 0 then
+        local urgency = 1.0 - math.min(1.0, remaining / brake)
+        targetDuty = err > 0 and (neutral * (1.0 - urgency)) or (neutral + ((1.0 - neutral) * urgency))
+    else
+        local adj = (TUNE.spam.ProportionalGain * err) + (TUNE.spam.DerivativeGain * fishVel) - (TUNE.spam.VelocityDamping * playerbarVel)
+        targetDuty = math.max(0.0, math.min(1.0, neutral + adj))
+    end
+    self.pwmAccumulator = self.pwmAccumulator + targetDuty
+    if self.pwmAccumulator >= 1.0 then
+        self.pwmAccumulator = self.pwmAccumulator - 1.0
+        self:SpamHold()
+    else
+        self:SpamRelease()
+    end
+end
+
+Controller._metrics = function(self, ctx)
+    ctx = ctx or getReelBarContext()
+    local fishCenter, barCenter, barWidth = readNormalizedReelMetrics(ctx)
+    if not fishCenter then return nil end
+    barWidth = (barWidth ~= barWidth or barWidth < 0.001) and 0.001 or barWidth
+    if ROD_KIND == "pinion" then fishCenter = pinionAdjust(fishCenter, barCenter, barWidth) end
+    self.obsFish, self.obsBar = fishCenter, barCenter
+    return fishCenter, barCenter, barWidth
+end
+
+Controller._resetPredictionOnJump = function(self, fishCenter, barCenter, barWidth01, now)
+    local jumpThreshold = math.max(0.12, barWidth01 * 1.50)
+    local teleported = self.lastDirectFish ~= nil and math.abs(fishCenter - self.lastDirectFish) >= jumpThreshold
+    self.lastDirectFish = fishCenter
+    if not teleported then return false end
+
+    self.hasLastFrame = false
+    self.fishVelEma, self.barVelEma = 0.0, 0.0
+    self.smoothControl, self.errorIntegral = 0.0, 0.0
+    self.centerPulseReleaseUntil = 0.0
+    self.wasInStableZone = false
+    self.lastBarRaw = barCenter
+    self.trackingWarmupUntil = now + 0.08
+    return true
+end
+
+Controller.UpdatePredict = function(self, ctx)
+    ctx = ctx or getReelBarContext(); local fishCenter, barCenter, barWidth01 = self:_metrics(ctx); if not fishCenter then self:Release(); return end
+    local s, now = TUNE.predict, os.clock()
+    self:_resetPredictionOnJump(fishCenter, barCenter, barWidth01, now)
+    local dt = self.hasLastFrame and math.max(0.001, now - self.lastTime) or 0.016
+    local fishX, bar, barWidth = fishCenter * 1000.0, barCenter * 1000.0, math.max(1.0, barWidth01 * 1000.0)
+    if not self.hasLastFrame then
+        self.smoothFishX, self.smoothBarCenter, self.prevFishX, self.prevBarCenter, self.lastTime, self.hasLastFrame = fishX, bar, fishX, bar, now, true
+    else
+        local alpha = clampn(s.PositionAlpha, 0.2, 0.92)
+        self.smoothFishX = alpha * fishX + (1.0 - alpha) * self.smoothFishX
+        self.smoothBarCenter = alpha * bar + (1.0 - alpha) * self.smoothBarCenter
+    end
+    local fishVel = (self.smoothFishX - self.prevFishX) / dt
+    local barVel  = (self.smoothBarCenter - self.prevBarCenter) / dt
+    self.fishVelEma = s.FishVelAlpha * fishVel + (1.0 - s.FishVelAlpha) * self.fishVelEma
+    self.barVelEma  = s.BarVelAlpha  * barVel  + (1.0 - s.BarVelAlpha)  * self.barVelEma
+    self.prevFishX, self.prevBarCenter, self.lastTime = self.smoothFishX, self.smoothBarCenter, now
+    local err
+    if s.UsePrediction then
+        local baseError = self.smoothFishX - self.smoothBarCenter
+        local fishLead = clampn(self.fishVelEma * s.FishPredT, -math.max(2.0, barWidth * 0.18), math.max(2.0, barWidth * 0.18))
+        local barLead  = clampn(self.barVelEma  * s.BarPredT,  -math.max(2.0, barWidth * 0.12), math.max(2.0, barWidth * 0.12))
+        local predictedError = self.smoothFishX + 0.5 * fishLead - (self.smoothBarCenter + 0.35 * barLead)
+        err = 0.65 * baseError + 0.35 * predictedError
+    else
+        err = self.smoothFishX - self.smoothBarCenter
+    end
+    if self.fishVelEma > 0 and err > -barWidth * 0.1 then err = err + clampn(self.fishVelEma * s.RightMoveLeadT, 0, math.max(2.0, barWidth * 0.22)) end
+    err = err + clampn(barWidth * 0.035, 1.5, 5.0)
+    self.errorIntegral = clampn(self.errorIntegral + err * dt, -s.IntegralClamp, s.IntegralClamp)
+    local sideMargin, clampV = barWidth * s.BarRatioFromSide, math.max(s.PdClamp > 0 and s.PdClamp or 30.0, s.OnThreshold + 1.0)
+    local rawControl
+    if self.smoothFishX < sideMargin then rawControl = -clampV elseif self.smoothFishX > 1000.0 - sideMargin then rawControl = clampV
+    else rawControl = s.Kp * err + s.Ki * self.errorIntegral + s.Kd * (self.fishVelEma - self.barVelEma)
+        if s.PdClamp > 0 then rawControl = clampn(rawControl, -s.PdClamp, s.PdClamp) end
+    end
+    self.smoothControl = s.ControlAlpha * rawControl + (1.0 - s.ControlAlpha) * self.smoothControl
+    local control, hold = self.smoothControl, false
+    local centerZone = math.max(2.0, barWidth * s.CenterZoneRatio)
+    if math.abs(err) <= centerZone then
+        if now < self.centerPulseReleaseUntil then hold = false
+        elseif control > s.OnThreshold then
+            hold = posmod(now, s.CenterPulsePeriodS) < math.max(0.001, s.CenterPulseHoldS)
+            if hold then self.centerPulseReleaseUntil = now + math.max(0, s.CenterReleaseBlipS) end
+        elseif control < -s.OnThreshold then hold = false
+        elseif control > 0 then hold = posmod(now, s.CenterWeakPeriodS) < math.max(0.001, s.CenterWeakHoldS)
+        else hold = false end
+    else hold = control > s.OnThreshold end
+    if hold then self:Hold() else self:Release() end
+end
+
+Controller._hybridEma = function(self, fishCenter, barCenter, now, s)
+    local fishX, barC, dt = fishCenter * 1000.0, barCenter * 1000.0, self.hasLastFrame and math.max(0.001, now - self.lastTime) or 0.016
+    if not self.hasLastFrame then
+        self.smoothFishX, self.smoothBarCenter, self.prevFishX, self.prevBarCenter, self.lastTime, self.hasLastFrame = fishX, barC, fishX, barC, now, true
+        return
+    end
+    local alpha = clampn(s.PositionAlpha, 0.2, 0.92)
+    self.smoothFishX = alpha * fishX + (1.0 - alpha) * self.smoothFishX
+    self.smoothBarCenter = alpha * barC  + (1.0 - alpha) * self.smoothBarCenter
+    local fishVel = (self.smoothFishX - self.prevFishX) / dt
+    local barVel  = (self.smoothBarCenter - self.prevBarCenter) / dt
+    self.fishVelEma = s.FishVelAlpha * fishVel + (1.0 - s.FishVelAlpha) * self.fishVelEma
+    self.barVelEma  = s.BarVelAlpha  * barVel  + (1.0 - s.BarVelAlpha)  * self.barVelEma
+    local maxv = math.max(1.0, s.MaxVelocity * 1000.0)
+    self.barVelEma = clampn(self.barVelEma, -maxv, maxv)
+    self.prevFishX, self.prevBarCenter, self.lastTime = self.smoothFishX, self.smoothBarCenter, now
+end
+
+Controller._hybridComputeFine = function(self, fishCenter, barCenter, barWidth01, now, s)
+    local fishX, barC, barWidth = fishCenter * 1000.0, barCenter * 1000.0, math.max(1.0, barWidth01 * 1000.0)
+    local dt = self.hasLastFrame and math.max(0.001, now - self.lastTime) or 0.016
+    if not self.hasLastFrame then
+        self.smoothFishX, self.smoothBarCenter, self.prevFishX, self.prevBarCenter, self.lastTime, self.hasLastFrame = fishX, barC, fishX, barC, now, true
+    else
+        local alpha = clampn(s.PositionAlpha, 0.2, 0.92)
+        self.smoothFishX = alpha * fishX + (1.0 - alpha) * self.smoothFishX
+        self.smoothBarCenter = alpha * barC  + (1.0 - alpha) * self.smoothBarCenter
+    end
+    local fishVelRaw = (self.smoothFishX - self.prevFishX) / dt
+    local barVelRaw  = (self.smoothBarCenter - self.prevBarCenter) / dt
+    self.fishVelEma = s.FishVelAlpha * fishVelRaw + (1.0 - s.FishVelAlpha) * self.fishVelEma
+    self.barVelEma  = s.BarVelAlpha  * barVelRaw  + (1.0 - s.BarVelAlpha)  * self.barVelEma
+    local maxv = math.max(1.0, s.MaxVelocity * 1000.0)
+    self.barVelEma = clampn(self.barVelEma, -maxv, maxv)
+    self.prevFishX, self.prevBarCenter, self.lastTime = self.smoothFishX, self.smoothBarCenter, now
+    local err
+    if s.UsePrediction then
+        local baseError = self.smoothFishX - self.smoothBarCenter
+        local fishLead = clampn(self.fishVelEma * s.FishPredT, -math.max(2.0, barWidth * 0.18), math.max(2.0, barWidth * 0.18))
+        local predictedBarVel = clampn(self.barVelEma + (self.smoothControl > 0 and s.HoldAcceleration or s.ReleaseAcceleration) * 1000.0 * s.BarPredT, -maxv, maxv)
+        local barLead = clampn(predictedBarVel * s.BarPredT, -math.max(2.0, barWidth * 0.12), math.max(2.0, barWidth * 0.12))
+        err = 0.65 * baseError + 0.35 * (self.smoothFishX + 0.25 * fishLead - (self.smoothBarCenter + 0.175 * barLead))
+    else err = self.smoothFishX - self.smoothBarCenter end
+    if self.fishVelEma > 0 and err > -barWidth * 0.1 then err = err + clampn(self.fishVelEma * s.RightMoveLeadT, 0, math.max(2.0, barWidth * 0.22)) end
+    err = err + clampn(barWidth * 0.035, 1.5, 5.0)
+    self.errorIntegral = clampn(self.errorIntegral + err * dt, -s.IntegralClamp, s.IntegralClamp)
+    local sideMargin, clampV = barWidth * s.BarRatioFromSide, math.max(s.PdClamp > 0 and s.PdClamp or 30.0, s.OnThreshold + 1.0)
+    local rawControl
+    if self.smoothFishX < sideMargin then rawControl = -clampV elseif self.smoothFishX > 1000.0 - sideMargin then rawControl = clampV
+    else rawControl = s.Kp * err + s.Ki * self.errorIntegral + s.Kd * (self.fishVelEma - self.barVelEma)
+        if s.PdClamp > 0 then rawControl = clampn(rawControl, -s.PdClamp, s.PdClamp) end
+    end
+    self.smoothControl = s.ControlAlpha * rawControl + (1.0 - s.ControlAlpha) * self.smoothControl
+    local control, centerZone, desiredHold = self.smoothControl, math.max(2.0, barWidth * s.CenterZoneRatio), false
+    if math.abs(err) <= centerZone then
+        local enteringStable = not self.wasInStableZone; self.wasInStableZone = true
+        if enteringStable then self.stableHybridUntil = now + 3.0 end
+        if now < self.stableHybridUntil then desiredHold = control > s.OnThreshold
+        else
+            if now < self.centerPulseReleaseUntil then desiredHold = false
+            elseif control > s.OnThreshold then
+                local h = posmod(now, s.CenterPulsePeriodS) < math.max(0.001, s.CenterPulseHoldS)
+                if h then self.centerPulseReleaseUntil = now + math.max(0, s.CenterReleaseBlipS) end
+                desiredHold = h
+            elseif control < -s.OnThreshold then desiredHold = false
+            else desiredHold = (control > 0) and (posmod(now, s.CenterWeakPeriodS) < math.max(0.001, s.CenterWeakHoldS)) end
+        end
+    else self.wasInStableZone = false; desiredHold = control > s.OnThreshold end
+    return desiredHold
+end
+
+Controller.UpdateHybrid = function(self, ctx)
+    ctx = ctx or getReelBarContext(); local fishCenter, barCenter, barWidth01 = self:_metrics(ctx); if not fishCenter then self:Release(); return end
+    local s, now = TUNE.hybrid, os.clock()
+    self:_resetPredictionOnJump(fishCenter, barCenter, barWidth01, now)
+    if self.lastBarRaw == nil then self.lastBarRaw = barCenter end
+    local playerbarVelocity = barCenter - self.lastBarRaw; self.lastBarRaw = barCenter
+    local err = fishCenter - barCenter
+    if now < self.trackingWarmupUntil then self:_hybridEma(fishCenter, barCenter, now, s); if err > math.max(0.015, barWidth01 * 0.04) then self:Hold() else self:Release() end return end
+    if barCenter < s.EdgeBoundary then self:_hybridEma(fishCenter, barCenter, now, s); self:Hold(); return end
+    if barCenter > 1.0 - s.EdgeBoundary then self:_hybridEma(fishCenter, barCenter, now, s); self:Release(); return end
+    if s.EnableHardCorrection and math.abs(err) > s.CloseThreshold then
+        local remaining = math.max(0.0, math.abs(err) - s.CloseThreshold)
+        if (err * (fishCenter - (barCenter + playerbarVelocity * s.PredictionStrength * (1.0 - s.Resilience)))) > 0 and not ((err * playerbarVelocity) > 0 and (math.abs(playerbarVelocity) * 8.0 >= remaining)) then
+            self:_hybridEma(fishCenter, barCenter, now, s); if err > 0 then self:Hold() else self:Release() end return
+        end
+    end
+    local hold = self:_hybridComputeFine(fishCenter, barCenter, barWidth01, now, s); if hold then self:Hold() else self:Release() end
+end
+
+Controller.Update = function(self, ctx)
+    local mode = MAIN.tracker_mode
+    if mode == "predict" then return self:UpdatePredict(ctx) elseif mode == "hybrid" then return self:UpdateHybrid(ctx) end
+    return self:UpdateSpam(ctx)
+end
+
+controller = Controller.new()
+controllerR = Controller.new()
+controllerR.button = "rmb"
+
+local function resolveCastThreshold()
+    local mode = MAIN.cast_mode
+    if mode == "perfect" then return 100.0
+    elseif mode == "minimum" then return clampn(MAIN.minimum_cast_power or 5, 1, 30)
+    elseif mode == "random" then
+        if not Macro.randomThreshold then Macro.randomThreshold = math.random(30, 95) end
+        return Macro.randomThreshold
+    end
+    return 96.0
+end
+
+startMacroCycle = function(preserveSuppression, adoptExistingMinigame)
+    enableRobloxInput()
+    DreambreakerActive = (ROD_KIND == "dreambreaker")
+    releaseMouse(true)
+    releaseMouse2()
+    controller:Reset()
+    controllerR:Reset()
+    clearMacroPhaseCache()
+    if not preserveSuppression then Macro.suppressMinigameUntil = 0 end
+    local existingMinigame = adoptExistingMinigame and type(fishingMinigameActive) == "function"
+        and fishingMinigameActive() or nil
+    Pinion.notesCaught = 0
+    Pinion.noteCounted = false
+    Pinion.resonanceActive = false
+    if not existingMinigame and not Macro.ActivatedUiNav then
+        activateUiNav()
+        Macro.ActivatedUiNav = true
+        task.wait(0.05)
+    end
+    local nowMs = tick() * 1000
+    Macro.powerPercent = ""
+    Macro.progressPercent = ""
+    Macro.castStartedAt = nowMs
+    Macro.castReleasedAt = 0
+    Macro.castBarSeen = false
+    Macro.hadMetricsLastTick = false
+    Macro.fishInputReadyAt = 0
+    Macro.startupActive = false
+    Macro.startupStartedAt = 0
+    Macro.startupStartFish = nil
+    Macro.fishingLostAt = 0
+    Macro.completionReached = false
+    Macro.completionReachedAt = 0
+    Macro.outcomeResolved = false
+    Macro.lastShakedAt = 0
+    Macro.shakeStartedAt = 0
+    Macro.shakeSeenAt = 0
+    Macro.reelWaitStartedAt = 0
+    Macro.castChargeLastPct = nil
+    Macro.castChargeMotionAt = 0
+    Macro.castThreshold = resolveCastThreshold()
+    Macro.randomThreshold = nil
+    Macro.castWaitTimeoutMs = math.max(5000, MAIN.cast_timeout_ms)
+    Macro.fishingEndGraceMs = 100
+    Macro.shakingIntervalMs = MAIN.shake_interval_ms
+    Macro.fhHoldStartedAt = 0
+    Macro.fhMotionAt = 0
+    Macro.fhLastFish = nil
+    Macro.fhLastBar = nil
+    Macro.fhLastProg = nil
+    Macro.reelInsaneStreak = 0
+    Macro.bellonaMidX = nil
+    Macro.wdSig = ""
+    Macro.wdSignalAt = nowMs
+    Macro.wdRecoveryStage = 0
+    Macro.nextCycleAt = 0
+    Macro.phase = existingMinigame or (not MAIN.auto_cast_enabled and "REELWATCH" or "CASTING")
+end
+
+stopMacroCycle = function(nextPhase)
+    releaseMouse(true)
+    releaseMouse2()
+    controller:Reset()
+    controllerR:Reset()
+    Macro.powerPercent = ""
+    Macro.progressPercent = ""
+    Macro.castStartedAt = 0
+    Macro.castReleasedAt = 0
+    Macro.castBarSeen = false
+    Macro.fishingLostAt = 0
+    Macro.completionReached = false
+    Macro.completionReachedAt = 0
+    Macro.outcomeResolved = false
+    Macro.lastShakedAt = 0
+    Macro.hadMetricsLastTick = false
+    clearMacroPhaseCache()
+    Macro.phase = nextPhase or "OFF"
+end
+
+clearMacroPhaseCache = function() Macro.reelBar, Macro.fishInst, Macro.playerbar = nil, nil, nil end
+
+local function finishMinigame(caught, suppressMs, cycleDelayMs)
+    if not Macro.outcomeResolved then
+        Macro.outcomeResolved = true
+        if caught then
+            Macro.fishCaughtCount = Macro.fishCaughtCount + 1
+        else
+            Macro.fishLostCount = Macro.fishLostCount + 1
+        end
+    end
+    if suppressMs and suppressMs > 0 then
+        local nowMs = tick() * 1000
+        Macro.suppressMinigameUntil = nowMs + suppressMs
+        Macro.nextCycleAt = nowMs + (cycleDelayMs or math.min(2500, suppressMs * 0.5))
+    else
+        Macro.nextCycleAt = 0
+    end
+    stopMacroCycle("DONE")
+end
+
+local function resetFishingControl(nowMs)
+    releaseMouse(true)
+    releaseMouse2()
+    controller:Reset()
+    controllerR:Reset()
+    clearMacroPhaseCache()
+    Macro.hadMetricsLastTick = false
+    Macro.fishInputReadyAt = 0
+    Macro.startupActive = false
+    Macro.fhHoldStartedAt = 0
+    Macro.fhMotionAt = nowMs or tick() * 1000
+    Macro.fhLastFish = nil
+    Macro.fhLastBar = nil
+    Macro.fhLastProg = nil
+end
+
+Phases = {
+    Casting = function()
+        Macro.progressPercent = ""
+        if math.max(0, MAIN.pre_cast_delay_ms) > 0 and (tick()*1000 - Macro.castStartedAt) < MAIN.pre_cast_delay_ms then return end
+        if not equipFishingRod() then Macro.powerPercent = "Equip Rod" return end
+        holdMouse()
+        if Macro.castStartedAt == 0 then Macro.castStartedAt = tick() * 1000 end
+        local bar = resolvePowerBar(); if not bar then local t0 = tick()*1000 repeat task.wait(0.002); bar = resolvePowerBar() until bar or (tick()*1000 - t0) >= 12 end
+        if not bar then
+            Macro.powerPercent = "---"; local castAgeMs = tick()*1000 - Macro.castStartedAt
+            if not Macro.castBarSeen and castAgeMs >= 2000 then Macro.castTimeoutCount = Macro.castTimeoutCount + 1; if MAIN.cast_on_timeout then startMacroCycle() else stopMacroCycle("OFF") end return end
+            if castAgeMs >= Macro.castWaitTimeoutMs then Macro.castTimeoutCount = Macro.castTimeoutCount + 1; if MAIN.cast_on_timeout then startMacroCycle() else stopMacroCycle("OFF") end end
+            return
+        end
+        Macro.castBarSeen = true; local percent = readPowerBarPercent(bar)
+        local releaseAt = Macro.castThreshold - (Macro.castThreshold >= 99.9 and MAIN.perfect_tolerance or 0)
+        if percent and percent < releaseAt and percent >= releaseAt - 15 then
+            local t0, peak = tick() * 1000, percent
+            repeat task.wait(0.002); local p = readPowerBarPercent(bar); if p then percent = p; if p > peak then peak = p end; if p >= releaseAt or p <= peak - 3 then break end end until (tick()*1000 - t0) >= 45
+        end
+        local nowMs = tick() * 1000
+        if percent then Macro.powerPercent = string.format("%.1f", percent); if percent >= releaseAt then releaseMouse(); Macro.castReleasedAt = tick() * 1000; Macro.phase = "CASTED"; return end else Macro.powerPercent = "---" end
+        local moved = (percent ~= nil) and (Macro.castChargeLastPct == nil or math.abs(percent - Macro.castChargeLastPct) >= 0.5)
+        if moved then Macro.castChargeMotionAt = nowMs end
+        Macro.castChargeLastPct = percent
+        if Macro.castChargeMotionAt == 0 then Macro.castChargeMotionAt = nowMs end
+        if Macro.castBarSeen and (nowMs - Macro.castChargeMotionAt) >= 1200 then Macro.castTimeoutCount = Macro.castTimeoutCount + 1; if MAIN.cast_on_timeout then startMacroCycle() else stopMacroCycle("OFF") end return end
+        if (nowMs - Macro.castStartedAt) >= Macro.castWaitTimeoutMs then Macro.castTimeoutCount = Macro.castTimeoutCount + 1; if MAIN.cast_on_timeout then startMacroCycle() else stopMacroCycle("OFF") end end
+    end,
+
+    Casted = function()
+        Macro.powerPercent, Macro.progressPercent = "", ""; releaseMouse(true)
+        if Macro.castReleasedAt == 0 then Macro.castReleasedAt = tick() * 1000 end
+        local postCastDelay = MAIN.post_cast_delay_ms
+        if InstaCatch and InstaCatch.active and InstaCatch.fastCycle then postCastDelay = math.min(postCastDelay, 50) end
+        if (tick()*1000 - Macro.castReleasedAt) < postCastDelay then return end
+        Macro.lastShakedAt = 0
+        Macro.shakeStartedAt = tick() * 1000
+        Macro.shakeSeenAt = 0
+        Macro.reelWaitStartedAt = 0
+        Macro.phase = "SHAKE"
+    end,
+
+    Shake = function()
+        local nowMs = tick() * 1000
+        Macro.powerPercent, Macro.progressPercent = "", ""; releaseMouse(true)
+        if Macro.shakeStartedAt == 0 then Macro.shakeStartedAt = nowMs end
+        if isTranquilityRod(ROD) and getTranquilityLaneContainer() then Macro.lastShakedAt, Macro.fishingLostAt, Macro.phase = 0, 0, "TRANQUILITY" return end
+        if hasActiveFishingContext() then Macro.lastShakedAt, Macro.fishingLostAt, Macro.phase = 0, 0, "FISHING" return end
+        local shakeGui = getShakeGui()
+        local button = shakeButtonInst()
+        if shakeGui then
+            Macro.shakeSeenAt = nowMs
+            Macro.reelWaitStartedAt = 0
+            Macro.wdSignalAt = nowMs
+            if MAIN.auto_shake_enabled and (Macro.lastShakedAt == 0 or nowMs - Macro.lastShakedAt >= Macro.shakingIntervalMs) then
+                if button then triggerShake(button) else sendEnter() end
+                Macro.lastShakedAt = tick() * 1000
+            end
+            return
+        end
+        if Macro.shakeSeenAt == 0 and MAIN.auto_shake_enabled and (Macro.lastShakedAt == 0 or nowMs - Macro.lastShakedAt >= Macro.shakingIntervalMs) then
+            sendEnter()
+            Macro.lastShakedAt = tick() * 1000
+            Macro.wdSignalAt = Macro.lastShakedAt
+        end
+        if Macro.shakeSeenAt > 0 and nowMs - Macro.shakeSeenAt >= 350 then
+            Macro.reelWaitStartedAt = nowMs
+            Macro.phase = "WAIT_REEL"
+            return
+        end
+        local shakeTimeoutMs = isTryhardRod(ROD) and 18000 or 30000
+        if nowMs - Macro.shakeStartedAt >= shakeTimeoutMs then
+            forceReequipFishingRod()
+            startMacroCycle()
+        end
+    end,
+
+    WaitReel = function()
+        local nowMs = tick() * 1000
+        Macro.powerPercent, Macro.progressPercent = "", ""
+        releaseMouse(true)
+        releaseMouse2()
+        if isTranquilityRod(ROD) and getTranquilityLaneContainer() then Macro.fishingLostAt, Macro.phase = 0, "TRANQUILITY" return end
+        if hasActiveFishingContext() then Macro.fishingLostAt, Macro.phase = 0, "FISHING" return end
+        local shakeGui = getShakeGui()
+        if shakeGui then
+            Macro.shakeSeenAt = nowMs
+            Macro.phase = "SHAKE"
+            return
+        end
+        if Macro.reelWaitStartedAt == 0 then Macro.reelWaitStartedAt = nowMs end
+        local reelWaitTimeoutMs = isTryhardRod(ROD) and 9000 or 5000
+        if nowMs - Macro.reelWaitStartedAt >= reelWaitTimeoutMs then
+            Macro.suppressMinigameUntil = nowMs + 1500
+            forceReequipFishingRod()
+            startMacroCycle(true)
+        end
+    end,
+
+    ReelWatch = function()
+        Macro.powerPercent, Macro.progressPercent = "", ""; releaseMouse()
+    end,
+
+    Fishing = function()
+        local nowMs = tick() * 1000
+        Macro.powerPercent = ""; local visible = reelGuiVisible(); local ctx = visible and getReelBarContext() or nil; local prog = getFishingCompletionPercent()
+        Macro.progressPercent = prog and tostring(math.floor(prog + 0.5)) or ""
+        if prog and prog >= MAIN.completion_threshold and not Macro.completionReached then
+            Macro.completionReached = true
+            Macro.completionReachedAt = nowMs
+        end
+        if Macro.completionReached then
+            releaseMouse(true)
+            releaseMouse2()
+            controller:Reset()
+            controllerR:Reset()
+            local fast = InstaCatch and InstaCatch.active and InstaCatch.fastCycle
+            local completionGraceMs = fast and InstaCatch.completionGraceMs or 2500
+            if not visible then
+                finishMinigame(true)
+            elseif nowMs - Macro.completionReachedAt >= completionGraceMs then
+                if fast then
+                    finishMinigame(true, InstaCatch.staleSuppressMs, InstaCatch.recastDelayMs)
+                else
+                    finishMinigame(true, 4000)
+                end
+            end
+            return
+        end
+        if ctx and ROD_KIND ~= "bellona" then
+            if reelMetricsSane(ctx) then Macro.reelInsaneStreak = 0 else Macro.reelInsaneStreak = (Macro.reelInsaneStreak or 0) + 1; if Macro.reelInsaneStreak >= 2 then Macro.reelBar, Macro.fishInst, Macro.playerbar, Macro.reelVerifiedAt, ctx = nil, nil, nil, 0, nil end end
+        else Macro.reelInsaneStreak = 0 end
+        if ctx then
+            Macro.fishingLostAt = 0
+            if MAIN.auto_reel_enabled then
+                if ROD_KIND == "lullaby" then handleLullaby() return end
+                if ROD_KIND == "bellona" then
+                    local reels = getAllReelContexts()
+                    if #reels >= 2 then Macro.bellonaMidX = (reels[1].x + reels[#reels].x) / 2; controller:Update(reels[1]); controllerR:Update(reels[#reels])
+                    elseif #reels == 1 then local r = reels[1]; if Macro.bellonaMidX and r.x > Macro.bellonaMidX then controllerR:Update(r); releaseMouse(); controller:Reset() else controller:Update(r); releaseMouse2(); controllerR:Reset() end
+                    else releaseMouse(); releaseMouse2() end
+                    return
+                end
+                if hasActiveFishingContext(ctx) then
+                    if not Macro.hadMetricsLastTick then
+                        Macro.hadMetricsLastTick, Macro.fishInputReadyAt, Macro.startupActive, Macro.startupStartedAt, Macro.startupStartFish = true, nowMs + (TUNE.predict.InputReadyMs or 0), (MAIN.tracker_mode == "predict"), nowMs, controller:GetFishPosition(ctx)
+                        controller:Reset()
+                    end
+                    if nowMs < Macro.fishInputReadyAt then releaseMouse() return end
+                    if Macro.startupActive then
+                        local fc = controller:GetFishPosition(ctx)
+                        if (Macro.startupStartFish and fc and math.abs(fc - Macro.startupStartFish) >= 0.0125) or (nowMs - Macro.startupStartedAt) >= 800 then Macro.startupActive = false; controller:Reset() else controller:UpdateSpam(ctx) return end
+                    end
+                    controller:Update(ctx)
+                    local f, b = controller.obsFish, controller.obsBar
+                    local metricsMoved =
+                        (f ~= nil and (Macro.fhLastFish == nil or math.abs(f - Macro.fhLastFish) >= 0.0015))
+                        or (b ~= nil and (Macro.fhLastBar == nil or math.abs(b - Macro.fhLastBar) >= 0.0015))
+                        or (prog ~= nil and (Macro.fhLastProg == nil or math.abs(prog - Macro.fhLastProg) >= 1.0))
+                    if metricsMoved then Macro.fhMotionAt = nowMs end
+                    Macro.fhLastFish, Macro.fhLastBar, Macro.fhLastProg = f, b, prog
+                    if not mouseHeld then Macro.fhHoldStartedAt = 0
+                    else
+                        if Macro.fhHoldStartedAt == 0 then Macro.fhHoldStartedAt = nowMs end
+                        if Macro.fhMotionAt == 0 then Macro.fhMotionAt = nowMs end
+                        if (nowMs - Macro.fhHoldStartedAt) >= 1200 and (nowMs - Macro.fhMotionAt) >= 3000 then
+                            resetFishingControl(nowMs)
+                            return
+                        end
+                    end
+                    if Macro.fhMotionAt > 0 and (nowMs - Macro.fhMotionAt) >= 5000 then
+                        resetFishingControl(nowMs)
+                        return
+                    end
+                else releaseMouse() end
+            else releaseMouse(); releaseMouse2() end
+            return
+        end
+        releaseMouse(); releaseMouse2(); controller:Reset(); controllerR:Reset(); Macro.hadMetricsLastTick = false
+        if Macro.fishingLostAt == 0 then Macro.fishingLostAt = tick() * 1000 end
+        if (tick()*1000 - Macro.fishingLostAt) >= (Macro.completionReached and Macro.fishingEndGraceMs or 2500) then
+            finishMinigame(Macro.completionReached)
+        end
+    end,
+
+    Tranquility = function()
+        local nowMs = tick() * 1000
+        Macro.powerPercent = ""; local root = getTranquilityRoot(); local prog = readTranquilityProgressPercent(root)
+        Macro.progressPercent = prog and tostring(math.floor(prog + 0.5)) or ""
+        if prog and prog >= MAIN.completion_threshold and not Macro.completionReached then
+            Macro.completionReached = true
+            Macro.completionReachedAt = nowMs
+        end
+        local container = root and getTranquilityLaneContainer(root) or nil
+        if Macro.completionReached then
+            local fast = InstaCatch and InstaCatch.active and InstaCatch.fastCycle
+            local completionGraceMs = fast and InstaCatch.completionGraceMs or 2500
+            if not container then
+                finishMinigame(true)
+            elseif nowMs - Macro.completionReachedAt >= completionGraceMs then
+                if fast then
+                    finishMinigame(true, InstaCatch.staleSuppressMs, InstaCatch.recastDelayMs)
+                else
+                    finishMinigame(true, 4000)
+                end
+            end
+            return
+        end
+        if container then
+            Macro.fishingLostAt = 0
+            if MAIN.auto_reel_enabled then
+                local lanes, fallbackKeys = { "Lane1", "Lane2", "Lane3", "Lane4" }, { "A", "S", "D", "F" }
+                for i, name in ipairs(lanes) do
+                    local lane = findChild(container, name)
+                    if lane and isGuiVisible(lane) then
+                        local key = fallbackKeys[i]; local kl = root and findChild(root, "KeyLabel" .. i) or nil
+                        if kl then local t = (readGuiText(kl) or ""):gsub("^%s*(.-)%s*$", "%1"); if #t == 1 then key = t:upper() end end
+                        local ok, kids = pcall(function() return lane:GetChildren() end)
+                        if ok and kids then
+                            for _, n in ipairs(kids) do
+                                if n.Name == "Note" and n.ClassName == "ImageLabel" and isGuiVisible(n) then
+                                    local p = readNotePosition(n); if p.sy >= 0.78 and p.sy <= 0.90 then local vk = key:byte(); if vk then tapKey(vk, 20) end end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            return
+        end
+        if Macro.fishingLostAt == 0 then Macro.fishingLostAt = tick() * 1000 end
+        if (tick()*1000 - Macro.fishingLostAt) >= Macro.fishingEndGraceMs then
+            finishMinigame(Macro.completionReached)
+        end
+    end
+}
+
+fishingMinigameActive = function()
+    if tick() * 1000 < Macro.suppressMinigameUntil then return nil end
+    if isTranquilityRod(ROD) and getTranquilityLaneContainer() then return "TRANQUILITY" end
+    if reelGuiVisible() and hasActiveFishingContext() then return "FISHING" end
+    return nil
+end
+
+local function metricSignature(value)
+    if type(value) ~= "number" or value ~= value then return "-" end
+    return tostring(math.floor(value * 500 + 0.5))
+end
+
+local function healthSafeToFish()
+    if not MAIN.health_check_enabled then return true end
+    local char = getCharacterModel(); if not char then return true end
+    local hum = findChild(char, "Humanoid") or char:FindFirstChildOfClass("Humanoid"); if not hum then return true end
+    local okH, health = pcall(function() return hum.Health end)
+    local okM, maxHealth = pcall(function() return hum.MaxHealth end)
+    if not (okH and okM) or maxHealth <= 0 then return true end
+    local pct = (health / maxHealth) * 100
+    if pct <= MAIN.health_threshold then
+        if not Macro.lowHealthNotified then
+            Macro.lowHealthNotified = true
+            Lib:Notify("Health Guard", string.format("HP %.0f%% - pausing until it recovers.", pct), 4, "warning")
+        end
+        return false
+    end
+    if Macro.lowHealthNotified then
+        Macro.lowHealthNotified = false
+        Lib:Notify("Health Guard", "HP recovered - resuming macro.", 2, "success")
+    end
+    return true
+end
+
+macroTick = function()
+    if not robloxActive() then releaseMouse(true); releaseMouse2(); return end
+    if Macro.cycleEnabled and not healthSafeToFish() then
+        releaseMouse(true)
+        releaseMouse2()
+        return
+    end
+    if Macro.cycleEnabled then
+        local ph = Macro.phase
+        if ph == "CASTING" or ph == "CASTED" or ph == "SHAKE" or ph == "WAIT_REEL" or ph == "REELWATCH" then
+            local mg = fishingMinigameActive()
+            if mg and mg ~= ph then
+                resetFishingControl(tick() * 1000)
+                Macro.lastShakedAt = 0
+                Macro.fishingLostAt = 0
+                Macro.completionReached = false
+                Macro.completionReachedAt = 0
+                Macro.outcomeResolved = false
+                Macro.phase = mg
+            elseif (ph == "CASTING" or ph == "CASTED") and shakeButtonVisible() then
+                local nowMs = tick() * 1000
+                releaseMouse(true)
+                Macro.lastShakedAt = 0
+                Macro.fishingLostAt = 0
+                Macro.shakeStartedAt = nowMs
+                Macro.shakeSeenAt = nowMs
+                Macro.reelWaitStartedAt = 0
+                Macro.phase = "SHAKE"
+            end
+        end
+    end
+    if Macro.cycleEnabled then handleMiguShift(); handleSplitbranch() end
+    if MAIN.watchdog_enabled and Macro.cycleEnabled then
+        local wp = Macro.phase
+        if wp ~= "OFF" and wp ~= "REELWATCH" then
+            local wnow = tick() * 1000
+            local sig = table.concat({
+                wp,
+                tostring(Macro.powerPercent),
+                tostring(Macro.progressPercent),
+                tostring(Macro.fishCaughtCount),
+                tostring(Macro.fishLostCount),
+                metricSignature(controller.obsFish),
+                metricSignature(controller.obsBar),
+                metricSignature(controllerR.obsFish),
+                metricSignature(controllerR.obsBar),
+            }, "|")
+            if sig ~= Macro.wdSig then
+                Macro.wdSig = sig
+                Macro.wdSignalAt = wnow
+                if Macro.wdRecoveryStage > 0 and (wnow - Macro.wdRecoveryAt) >= 3000 then
+                    Macro.wdRecoveryStage = 0
+                end
+            end
+            if Macro.wdSignalAt == 0 then Macro.wdSignalAt = wnow end
+            if (wp == "CASTING" or wp == "CASTED" or wp == "SHAKE" or wp == "WAIT_REEL") and wnow - Macro.wdRodCheckAt >= 1200 then
+                Macro.wdRodCheckAt = wnow
+                if not isAnythingEquipped() then
+                    Macro.wdRodStreak = Macro.wdRodStreak + 1
+                    if Macro.wdRodStreak >= 3 and wnow - Macro.wdRodEquipAt >= 1500 then ensureRodEquipped(); Macro.wdRodEquipAt = wnow end
+                else Macro.wdRodStreak = 0 end
+            end
+            if (wnow - Macro.wdSignalAt) >= math.max(8, MAIN.watchdog_stall_sec) * 1000 and (wnow - Macro.wdRecoveryAt) >= 10000 then
+                Macro.wdRecoveryAt, Macro.wdSignalAt = wnow, wnow
+                local activeMinigame = (wp == "FISHING" or wp == "TRANQUILITY") and fishingMinigameActive()
+                if activeMinigame and Macro.wdRecoveryStage == 0 then
+                    Macro.wdRecoveryStage = 1
+                    resetFishingControl(wnow)
+                    Lib:Notify("Watchdog", "Fishing controller reset after a stall.", 3, "warning")
+                else
+                    Macro.suppressMinigameUntil = wnow + 6000
+                    Macro.nextCycleAt = wnow + 3000
+                    resetFishingControl(wnow)
+                    forceReequipFishingRod()
+                    stopMacroCycle("DONE")
+                    Lib:Notify("Watchdog", "Fishing cycle restarted after a stall.", 3, "warning")
+                end
+                return
+            end
+        end
+    end
+    local p = Macro.phase
+    if     p == "CASTING"     then if type(Phases.Casting) == "function" then Phases.Casting() end
+    elseif p == "CASTED"      then if type(Phases.Casted) == "function" then Phases.Casted() end
+    elseif p == "SHAKE"       then if type(Phases.Shake) == "function" then Phases.Shake() end
+    elseif p == "WAIT_REEL"   then if type(Phases.WaitReel) == "function" then Phases.WaitReel() end
+    elseif p == "REELWATCH"   then if type(Phases.ReelWatch) == "function" then Phases.ReelWatch() end
+    elseif p == "FISHING"     then if type(Phases.Fishing) == "function" then Phases.Fishing() end
+    elseif p == "TRANQUILITY" then if type(Phases.Tranquility) == "function" then Phases.Tranquility() end
+    elseif p == "DONE"        then
+        if not Macro.cycleEnabled then
+            stopMacroCycle("OFF")
+        elseif tick() * 1000 >= Macro.nextCycleAt then
+            startMacroCycle(true)
+        end
+    end
+end
+
+local macroTickBusy = false
+local function runMacroTickProtected()
+    if macroTickBusy or KILL then return end
+    macroTickBusy = true
+    local ok, err = pcall(macroTick)
+    if ok then
+        Macro.tickErrorStreak = 0
+    else
+        Macro.tickErrorStreak = Macro.tickErrorStreak + 1
+        warn("[SOLAR tick]", err)
+        if Macro.tickErrorStreak >= 5 then
+            pcall(function()
+                local nowMs = tick() * 1000
+                Macro.suppressMinigameUntil = nowMs + 5000
+                Macro.nextCycleAt = nowMs + 2500
+                resetFishingControl(nowMs)
+                if Macro.cycleEnabled then
+                    forceReequipFishingRod()
+                    stopMacroCycle("DONE")
+                end
+            end)
+            Macro.tickErrorStreak = 0
+        end
+    end
+    macroTickBusy = false
+end
+
+-- Method 2 controls the reel once per Heartbeat. Casting, perfect-charge,
+-- shaking, and every non-reel phase stay on the normal macro loop.
+macroHeartbeatConnection = RunService.Heartbeat:Connect(function()
+    if MAIN.tracker_mode == "spam" and Macro.phase == "FISHING" then
+        runMacroTickProtected()
+    end
+end)
+
+task.spawn(function()
+    while not KILL do
+        local mode = MAIN.tracker_mode
+        if mode ~= "spam" or Macro.phase ~= "FISHING" then
+            runMacroTickProtected()
+        end
+        task.wait(((mode == "predict") and (TUNE.predict.TickMs or 10) or 10) / 1000)
+    end
+end)
+
+task.spawn(function()
+    while not KILL do
+        local okR, r = pcall(getHotbarRodName); if okR and type(r) == "string" and r ~= "" then ROD = r end
+        local kind, okT, toolName = "default", pcall(getEquippedToolName)
+        if okT and toolName and toolName ~= "" then local okK, k = pcall(classifyRod, toolName); if okK and k then kind = k end end
+        if kind == "default" then local okH, k2 = pcall(classifyRod, ROD); if okH and k2 then kind = k2 end end
+        if kind == "masterline" then
+            local pg = getPlayerGui(); local hud = pg and findChild(pg, "hud"); local sf = hud and (findChild(hud, "Frame") and findChild(findChild(hud, "Frame"), "safezone") or findChild(hud, "safezone"))
+            local statuses, mline = sf and findChild(sf, "statuses") or nil, nil
+            if statuses then
+                local ok, kids = pcall(function() return statuses:GetChildren() end)
+                if ok and kids then for _, c in ipairs(kids) do if c.Name:lower():sub(1, 10) == "masterline" then mline = c; break end end end
+            end
+            if mline then
+                local tooltip = findChild(mline, "tooltip")
+                local text = normalizeRodText(readGuiText(tooltip))
+                for line in text:gmatch("[^\n]+") do
+                    line = line:gsub("^%s*(.-)%s*$", "%1")
+                    local k = classifyRod(line); if k ~= "default" and k ~= "masterline" then kind = k break end
+                end
+            end
+        end
+        ROD_KIND, DreambreakerActive = kind, (kind == "dreambreaker")
+        task.wait(1.5)
+    end
+end)
+
+local win = Lib:CreateWindow({ title = "Fisch Automated", subtitle = "SOLAR v1.7", size = Vector2.new(500, 420), menuKey = "p", autoSave = true, rowLines = true })
+win:SetKeybindOverlay(true)
+local mainTab = win:Tab("Main Options", "target")
+local mainSec = mainTab:Section("Fisch Controls", "Left", "Master macro settings")
+
+mainSec:Toggle("Start Macroing", false, function(state)
+    if state then
+        enableRobloxInput()
+        if type(mouse1press) ~= "function" or type(mouse1release) ~= "function" then
+            Lib:Notify("Warning", "Matcha mouse input is unavailable; Auto Fish cannot cast or reel.", 4, "warning")
+            return
+        end
+        if not equipFishingRod() then Lib:Notify("Warning", "No fishing rod detected in hand or inventory.", 3, "warning") end
+        Macro.cycleEnabled = true; startMacroCycle(false, true); Lib:Notify("Status", "Automation started", 2, "success")
+    else Macro.cycleEnabled = false; stopMacroCycle("OFF"); Lib:Notify("Status", "Automation stopped", 2, "info") end
+end):AddKeybind("f3", "Toggle")
+
+mainSec:Toggle("Auto Cast", true, function(state)
+    MAIN.auto_cast_enabled = state
+    if Macro.cycleEnabled then if state then if Macro.phase == "REELWATCH" then Macro.phase = "CASTING" end else if Macro.phase == "CASTING" then releaseMouse(true); Macro.phase = "REELWATCH" end end end
+end)
+
+mainSec:Dropdown("Cast Mode", {"Perfect (100%)"}, {"Perfect (100%)", "Random", "Minimum (Fast)"}, false, function(v)
+    local selected = v[1]
+    if selected == "Perfect (100%)" then
+        MAIN.cast_mode = "perfect"
+    elseif selected == "Minimum (Fast)" then
+        MAIN.cast_mode = "minimum"
+    else
+        MAIN.cast_mode = "random"
+    end
+end)
+
+mainSec:Slider("Minimum Cast Power", 5, 1, 1, 30, "%", function(value)
+    MAIN.minimum_cast_power = value
+end)
+
+mainSec:Slider("Perfect Cast Tolerance", 0.6, 0.1, 0, 3, "%", function(value)
+    MAIN.perfect_tolerance = value
+end)
+
+mainSec:Toggle("Auto Shake", true, function(state) MAIN.auto_shake_enabled = state end)
+
+mainSec:Toggle("Auto Reel", true, function(state) MAIN.auto_reel_enabled = state end)
+
+mainSec:Dropdown("Fishing Method", {"Method 1 - Predict"}, {"Method 1 - Predict", "Method 2 - PWM"}, false, function(value)
+    local selected = value[1]
+    MAIN.tracker_mode = selected == "Method 2 - PWM" and "spam" or "predict"
+    releaseMouse(true)
+    releaseMouse2()
+    controller:Reset()
+    controllerR:Reset()
+    Macro.hadMetricsLastTick = false
+    Macro.fishInputReadyAt = 0
+    Macro.startupActive = false
+end)
+
+mainSec:Toggle("Health Guard", true, function(state)
+    MAIN.health_check_enabled = state
+    Macro.lowHealthNotified = false
+end)
+
+mainSec:Slider("Health Guard Threshold", 30, 5, 5, 90, "%", function(value)
+    MAIN.health_threshold = value
+end)
+
+local instaSec = mainTab:Section("Insta Catch", "Right", "GC speed and fast-cycle settings")
+
+local savedInstaWarm = type(_G.SOLAR_InstaCatchWarm) == "table" and _G.SOLAR_InstaCatchWarm or nil
+InstaCatch = {
+    cache = nil,
+    originals = nil,
+    warmCache = savedInstaWarm and savedInstaWarm.cache or nil,
+    warmOriginals = savedInstaWarm and savedInstaWarm.originals or nil,
+    active = false,
+    activationPending = false,
+    activationGeneration = 0,
+    power = 2500,
+    fastCycle = true,
+    completionGraceMs = 450,
+    recastDelayMs = 250,
+    staleSuppressMs = 900,
+    suppressToggleCallback = false,
+}
+
+local function applyInstaCatchPower()
+    if not InstaCatch.cache or type(applygc) ~= "function" then return false, 0 end
+    local ok, changed = pcall(function()
+        return applygc(InstaCatch.cache, {
+            progressefficiency = InstaCatch.power,
+            progressLossMultiplier = -InstaCatch.power,
+        })
+    end)
+    return ok and type(changed) == "number" and changed > 0, changed or 0
+end
+
+instaSec:Slider("Insta Catch Power", 2500, 100, 100, 5000, "x", function(value)
+    InstaCatch.power = value
+    if InstaCatch.active then applyInstaCatchPower() end
+end)
+
+instaSec:Toggle("Fast Insta Cycle", true, function(state)
+    InstaCatch.fastCycle = state
+end)
+
+instaSec:Slider("Insta GUI Grace", 450, 50, 250, 2500, "ms", function(value)
+    InstaCatch.completionGraceMs = value
+end)
+
+instaSec:Slider("Insta Recast Delay", 250, 50, 100, 2000, "ms", function(value)
+    InstaCatch.recastDelayMs = value
+    InstaCatch.staleSuppressMs = math.max(700, value + 500)
+end)
+
+local instaCatchToggle
+local INSTA_CATCH_KEYS = { "progressefficiency", "progressLossMultiplier" }
+
+local function saveInstaCatchWarmState(cache, originals)
+    InstaCatch.warmCache, InstaCatch.warmOriginals = cache, originals
+    _G.SOLAR_InstaCatchWarm = { cache = cache, originals = originals }
+end
+
+local function clearInstaCatchWarmState()
+    InstaCatch.warmCache, InstaCatch.warmOriginals = nil, nil
+    _G.SOLAR_InstaCatchWarm = nil
+end
+
+local function clearInstaCatchRestoreState()
+    InstaCatch.cache, InstaCatch.originals = nil, nil
+    _G.SOLAR_InstaCatchRestore = nil
+end
+
+local function scanInstaCatchState()
+    local ok, cache = pcall(function() return getgc(INSTA_CATCH_KEYS) end)
+    if not ok or type(cache) ~= "table" or #cache == 0 then
+        return nil, nil, "Insta Catch found no matching values."
+    end
+
+    local originals = {}
+    for _, entry in ipairs(cache) do
+        if entry.type == "number" and originals[entry.key] == nil then
+            originals[entry.key] = entry.value
+        end
+    end
+    if originals.progressefficiency == nil or originals.progressLossMultiplier == nil then
+        return nil, nil, "Insta Catch found incompatible values; no changes were made."
+    end
+    if math.abs(originals.progressefficiency) >= 100 or math.abs(originals.progressLossMultiplier) >= 100 then
+        return nil, nil, "Extreme GC values already exist. Rejoin once before enabling Insta Catch so OFF can restore safely."
+    end
+    return cache, originals, nil
+end
+
+local function applyInstaCatchValues(cache, values)
+    if not cache or not values or type(applygc) ~= "function" then return false, 0 end
+    local ok, changed = pcall(function()
+        return applygc(cache, values)
+    end)
+    return ok and type(changed) == "number" and changed > 0, changed or 0
+end
+
+restoreInstaCatch = function(silent)
+    local saved = type(_G.SOLAR_InstaCatchRestore) == "table" and _G.SOLAR_InstaCatchRestore or nil
+    local cache = InstaCatch.cache or (saved and saved.cache)
+    local originals = InstaCatch.originals or (saved and saved.originals)
+    if not cache or not originals then return false, 0 end
+
+    local restoredCache = cache
+    local restored, changed = applyInstaCatchValues(cache, originals)
+
+    -- Cached GC addresses can become stale after a respawn or rod change.
+    if not restored and originals and type(getgc) == "function" then
+        local ok, freshCache = pcall(function()
+            return getgc({ "progressefficiency", "progressLossMultiplier" })
+        end)
+        if ok and type(freshCache) == "table" and #freshCache > 0 then
+            restored, changed = applyInstaCatchValues(freshCache, originals)
+            if restored then restoredCache = freshCache end
+        end
+    end
+
+    if restored then
+        InstaCatch.active = false
+        saveInstaCatchWarmState(restoredCache, originals)
+        clearInstaCatchRestoreState()
+        if not silent then
+            Lib:Notify("Insta Catch", string.format("Disabled (%d original values restored)", changed), 2, "info")
+        end
+        return true, changed
+    end
+
+    if cache and originals then InstaCatch.active = true end
+    if not silent then
+        Lib:Notify("Warning", "Insta Catch could not restore its original values. Rejoin once to reset them.", 4, "warning")
+    end
+    return false, changed or 0
+end
+
+local function setInstaCatchToggleVisual(state)
+    task.defer(function()
+        if not instaCatchToggle or instaCatchToggle:Get() == state then return end
+        InstaCatch.suppressToggleCallback = true
+        instaCatchToggle:Set(state)
+        InstaCatch.suppressToggleCallback = false
+    end)
+end
+
+local function instaCatchActivationWanted(generation)
+    return not KILL
+        and InstaCatch.activationGeneration == generation
+        and instaCatchToggle
+        and instaCatchToggle:Get() == true
+end
+
+local function finishInstaCatchActivation(cache, originals, generation)
+    if not instaCatchActivationWanted(generation) then return false end
+    InstaCatch.cache, InstaCatch.originals = cache, originals
+    _G.SOLAR_InstaCatchRestore = { cache = cache, originals = originals }
+    local applied, changed = applyInstaCatchPower()
+    if not applied then
+        clearInstaCatchRestoreState()
+        return false
+    end
+
+    InstaCatch.active = true
+    InstaCatch.activationPending = false
+    saveInstaCatchWarmState(cache, originals)
+    Lib:Notify("Insta Catch", string.format("Enabled (%d values changed)", changed), 2, "success")
+    return true
+end
+
+local function activateInstaCatchAsync()
+    InstaCatch.activationGeneration = InstaCatch.activationGeneration + 1
+    local generation = InstaCatch.activationGeneration
+    InstaCatch.activationPending = true
+
+    task.spawn(function()
+        local cache, originals = InstaCatch.warmCache, InstaCatch.warmOriginals
+        local scanError
+        if cache and originals then
+            if finishInstaCatchActivation(cache, originals, generation) then return end
+            clearInstaCatchWarmState()
+            if not instaCatchActivationWanted(generation) then
+                InstaCatch.activationPending = false
+                return
+            end
+        end
+
+        if Macro.cycleEnabled and (Macro.phase == "FISHING" or Macro.phase == "TRANQUILITY") then
+            Lib:Notify("Insta Catch", "Queued until the current catch finishes to avoid a GC hitch.", 3, "info")
+            repeat
+                task.wait(0.05)
+            until not instaCatchActivationWanted(generation)
+                or not Macro.cycleEnabled
+                or (Macro.phase ~= "FISHING" and Macro.phase ~= "TRANQUILITY")
+        end
+        if not instaCatchActivationWanted(generation) then
+            InstaCatch.activationPending = false
+            return
+        end
+
+        task.wait()
+        if not instaCatchActivationWanted(generation) then
+            InstaCatch.activationPending = false
+            return
+        end
+        cache, originals, scanError = scanInstaCatchState()
+        if not instaCatchActivationWanted(generation) then
+            InstaCatch.activationPending = false
+            return
+        end
+        if not cache then
+            InstaCatch.activationPending = false
+            Lib:Notify("Warning", scanError or "Insta Catch could not scan its values.", 4, "warning")
+            setInstaCatchToggleVisual(false)
+            return
+        end
+
+        if not finishInstaCatchActivation(cache, originals, generation) then
+            InstaCatch.activationPending = false
+            Lib:Notify("Warning", "Insta Catch could not apply its values.", 3, "warning")
+            setInstaCatchToggleVisual(false)
+        end
+    end)
+end
+
+instaCatchToggle = instaSec:Toggle("Insta Catch", false, function(state)
+    if InstaCatch.suppressToggleCallback then return end
+    if state then
+        if type(getgc) ~= "function" or type(applygc) ~= "function" then
+            Lib:Notify("Warning", "getgc/applygc are required for reversible Insta Catch.", 3, "warning")
+            setInstaCatchToggleVisual(false)
+            return
+        end
+        if InstaCatch.active or InstaCatch.activationPending then return end
+        activateInstaCatchAsync()
+    else
+        if InstaCatch.activationPending and not InstaCatch.active then
+            InstaCatch.activationGeneration = InstaCatch.activationGeneration + 1
+            InstaCatch.activationPending = false
+            Lib:Notify("Insta Catch", "Activation cancelled.", 2, "info")
+            return
+        end
+        local hadSavedState = InstaCatch.cache ~= nil or type(_G.SOLAR_InstaCatchRestore) == "table"
+        local restored = restoreInstaCatch(false)
+        if not restored and not hadSavedState then
+            Lib:Notify("Warning", "No saved Insta Catch state. Rejoin once to reset old changes.", 3, "warning")
+        elseif not restored then
+            setInstaCatchToggleVisual(true)
+        end
+    end
+end)
+instaCatchToggle:AddKeybind("f4", "Toggle")
+
+local totemTab = win:Tab("Totems & TP", "map-pin")
+local totemSec = totemTab:Section("Automatic Totems", "Left", "Uses one totem when the day/night cycle changes")
+
+totemSec:Dropdown("Day Totem", {"Sundial Totem"}, AVAILABLE_TOTEMS, false, function(value)
+    AutoTotem.dayTotem = value[1] or "None"
+    if AutoTotem.enabled then AutoTotem.lastCycleWasDay = nil end
+end)
+
+totemSec:Dropdown("Night Totem", {"Aurora Totem"}, AVAILABLE_TOTEMS, false, function(value)
+    AutoTotem.nightTotem = value[1] or "None"
+    if AutoTotem.enabled then AutoTotem.lastCycleWasDay = nil end
+end)
+
+totemSec:Toggle("Auto Totem", false, function(state)
+    AutoTotem.enabled = state
+    AutoTotem.lastCycleWasDay = nil
+    if state then
+        startAutoTotemThread()
+        Lib:Notify("Auto Totem", "Watching for day/night changes.", 2, "success")
+    else
+        AutoTotem.generation = AutoTotem.generation + 1
+        Lib:Notify("Auto Totem", "Disabled.", 2, "info")
+    end
+end)
+
+local WARP_LOCATIONS = {
+    {Name = "Moosewood",           Position = Vector3.new(500, 161, 235),        Cat = "Surface"},
+    {Name = "Roslit Bay",          Position = Vector3.new(-1720, 148, 733),      Cat = "Surface"},
+    {Name = "Mushgrove",           Position = Vector3.new(2459, 131, -646),      Cat = "Surface"},
+    {Name = "Snowcap",             Position = Vector3.new(2649, 156, 2402),      Cat = "Surface"},
+    {Name = "Terrapin",            Position = Vector3.new(-223, 155, 1996),      Cat = "Surface"},
+    {Name = "Ancient Isle",        Position = Vector3.new(5965, 259, 225),       Cat = "Surface"},
+    {Name = "Lost Jungle",         Position = Vector3.new(-2717, 154, -2026),    Cat = "Surface"},
+    {Name = "Forsaken Shores",     Position = Vector3.new(-2810, 211, 1539),     Cat = "Surface"},
+    {Name = "Sunstone",            Position = Vector3.new(-930, 226, -993),      Cat = "Surface"},
+    {Name = "Northern Expedition", Position = Vector3.new(19939, 1212, 5277),    Cat = "Surface"},
+    {Name = "Boreal Pines",        Position = Vector3.new(21577, 135, 4136),     Cat = "Surface"},
+    {Name = "Treasure Island",     Position = Vector3.new(8197, 230, -17186),    Cat = "Surface"},
+    {Name = "Castaway Cliffs",     Position = Vector3.new(549, 310, -2037),      Cat = "Surface"},
+    {Name = "Scoria Reach",        Position = Vector3.new(-5095, 146, -1500),    Cat = "Surface"},
+    {Name = "Grand Reef",          Position = Vector3.new(-3591, 146, 494),      Cat = "Surface"},
+    {Name = "Clouds",              Position = Vector3.new(1495, 2601, -1727),    Cat = "Surface"},
+    {Name = "Everturn Forest",     Position = Vector3.new(2530, 185, -2619),     Cat = "Surface"},
+
+    {Name = "The Depths",          Position = Vector3.new(946, -711, 1232),      Cat = "Deep"},
+    {Name = "Atlantis",            Position = Vector3.new(-4301, -603, 1816),    Cat = "Deep"},
+    {Name = "Tidefall",            Position = Vector3.new(2877, -1100, -50),     Cat = "Deep"},
+    {Name = "Keepers Altar",       Position = Vector3.new(1350, -805, -62),      Cat = "Deep"},
+    {Name = "Desolate Deep",       Position = Vector3.new(-1658, -214, -2847),   Cat = "Deep"},
+    {Name = "Crystal Cove",        Position = Vector3.new(1349, -596, 2331),     Cat = "Deep"},
+    {Name = "Mineshaft",           Position = Vector3.new(-739, -864, -158),     Cat = "Deep"},
+    {Name = "Vertigo",             Position = Vector3.new(-126, -515, 1143),     Cat = "Deep"},
+    {Name = "Luminescent Cavern",  Position = Vector3.new(-1093, -336, -4128),   Cat = "Deep"},
+    {Name = "Toxic Grove",         Position = Vector3.new(-2516, -276, -2354),   Cat = "Deep"},
+    {Name = "Living Garden",       Position = Vector3.new(-2387, -316, -2769),   Cat = "Deep"},
+
+    {Name = "Forgotten Temple",    Position = Vector3.new(-4862, -1792, -10114), Cat = "Special"},
+    {Name = "Calm Zone",           Position = Vector3.new(-4221, -11175, 3874),  Cat = "Special"},
+    {Name = "Abyssal Zenith",      Position = Vector3.new(-13454, -11035, 197),  Cat = "Special"},
+    {Name = "Veil of Forsaken",    Position = Vector3.new(-2528, -11220, 6943),  Cat = "Special"},
+    {Name = "Challenger's Deep",   Position = Vector3.new(-759, -3283, -665),    Cat = "Special"},
+    {Name = "Cultist Lair",        Position = Vector3.new(4468, -2687, -4675),   Cat = "Special"},
+    {Name = "Volcanic Vents",      Position = Vector3.new(-3474, -2257, 3847),   Cat = "Special"},
+    {Name = "The Void",            Position = Vector3.new(-32096, 9997, -23304), Cat = "Special"},
+}
+
+local function teleportRootTo(root, position)
+    if not root or not position then return false end
+    local target = Vector3.new(position.X, position.Y, position.Z)
+    local moved = pcall(function() root.Position = target end)
+    if not moved then moved = pcall(function() root.CFrame = CFrame.new(target) end) end
+    if moved then
+        pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+    end
+    return moved
+end
+
+local function warpTo(position)
+    local character = getCharacterModel()
+    local root = findChild(character, "HumanoidRootPart")
+    if not root then
+        Lib:Notify("Warp", "Character was not found.", 2, "warning")
+        return false
+    end
+    if teleportRootTo(root, position) then
+        Lib:Notify("Warp", "Teleported successfully.", 2, "success")
+        return true
+    end
+    Lib:Notify("Warp", "The HumanoidRootPart position could not be changed.", 3, "warning")
+    return false
+end
+
+local NO_PLAYER_CHOICE = "No other players"
+local selectedPlayerName = nil
+local playerDropdown
+
+local function getPlayerChoices(excludedName)
+    local choices = {}
+    local localPlayer = getLP()
+    local ok, playerList = pcall(function() return Players:GetPlayers() end)
+    if ok and playerList then
+        for _, player in ipairs(playerList) do
+            if player ~= localPlayer and player.Name ~= excludedName then choices[#choices + 1] = player.Name end
+        end
+    end
+    table.sort(choices, function(a, b) return a:lower() < b:lower() end)
+    if #choices == 0 then choices[1] = NO_PLAYER_CHOICE end
+    return choices
+end
+
+local function refreshPlayerDropdown(excludedName)
+    if KILL or not playerDropdown then return end
+    local choices = getPlayerChoices(excludedName)
+    local selectedStillExists = selectedPlayerName and selectedPlayerName ~= excludedName
+        and Players:FindFirstChild(selectedPlayerName) ~= nil
+    if not selectedStillExists then
+        selectedPlayerName = choices[1] ~= NO_PLAYER_CHOICE and choices[1] or nil
+    end
+    playerDropdown:UpdateChoices(choices)
+    playerDropdown:Set({selectedPlayerName or NO_PLAYER_CHOICE})
+end
+
+local playerTpSec = totemTab:Section("Teleports", "Right", "Players and saved places")
+local initialPlayerChoices = getPlayerChoices()
+playerDropdown = playerTpSec:Dropdown("Player", {initialPlayerChoices[1]}, initialPlayerChoices, false, function(value)
+    local selected = value[1]
+    selectedPlayerName = selected ~= NO_PLAYER_CHOICE and selected or nil
+end, "Select a player from the current server", true)
+
+playerTpSec:Button("Teleport to Player", function()
+    local targetPlayer = selectedPlayerName and Players:FindFirstChild(selectedPlayerName) or nil
+    if not targetPlayer then
+        Lib:Notify("Player TP", "Select a player who is still in the server.", 3, "warning")
+        refreshPlayerDropdown()
+        return
+    end
+    local targetCharacter = targetPlayer.Character or findChild(Workspace, targetPlayer.Name)
+    local targetRoot = findChild(targetCharacter, "HumanoidRootPart")
+    local localRoot = findChild(getCharacterModel(), "HumanoidRootPart")
+    if not targetRoot or not localRoot then
+        Lib:Notify("Player TP", "One of the characters has no HumanoidRootPart.", 3, "warning")
+        return
+    end
+    local ok, targetPosition = pcall(function() return targetRoot.Position end)
+    if ok and targetPosition and teleportRootTo(localRoot, targetPosition + Vector3.new(0, 3, 0)) then
+        Lib:Notify("Player TP", "Teleported to " .. targetPlayer.Name .. ".", 2, "success")
+    else
+        Lib:Notify("Player TP", "Could not teleport to " .. targetPlayer.Name .. ".", 3, "warning")
+    end
+end)
+
+pcall(function()
+    local signal = Players.PlayerAdded
+    if signal then
+        playerAddedConnection = signal:Connect(function()
+            task.defer(refreshPlayerDropdown)
+        end)
+    end
+end)
+
+pcall(function()
+    local signal = Players.PlayerRemoving
+    if signal then
+        playerRemovingConnection = signal:Connect(function(player)
+            if selectedPlayerName == player.Name then selectedPlayerName = nil end
+            refreshPlayerDropdown(player.Name)
+        end)
+    end
+end)
+
+task.spawn(function()
+    local previousSignature = table.concat(initialPlayerChoices, "\0")
+    while not KILL do
+        local choices = getPlayerChoices()
+        local signature = table.concat(choices, "\0")
+        if signature ~= previousSignature then
+            previousSignature = signature
+            refreshPlayerDropdown()
+        end
+        task.wait(1)
+    end
+end)
+
+local waterSec = totemTab:Section("Walk on Water", "Left", "Locks a reusable height plane")
+
+waterSec:Slider("Height Offset", 2, 0.25, -2, 6, " studs", function(value)
+    WaterWalk.heightOffset = value
+end)
+
+waterSec:Toggle("Walk on Water", false, function(state)
+    WaterWalk.enabled = state
+    WaterWalk.levelY = nil
+    if state then
+        if captureWaterWalkLevel() then
+            Lib:Notify("Walk on Water", "Height captured. Jumping remains enabled.", 3, "success")
+        else
+            Lib:Notify("Walk on Water", "Waiting for HumanoidRootPart.", 3, "warning")
+        end
+    else
+        Lib:Notify("Walk on Water", "Disabled.", 2, "info")
+    end
+end)
+
+waterSec:Button("Recapture Current Height", function()
+    WaterWalk.levelY = nil
+    if captureWaterWalkLevel() then
+        Lib:Notify("Walk on Water", "Current height captured.", 2, "success")
+    else
+        Lib:Notify("Walk on Water", "Character was not found.", 2, "warning")
+    end
+end)
+
+local placeChoices, placeByLabel = {}, {}
+for _, location in ipairs(WARP_LOCATIONS) do
+    local label = location.Name .. " (" .. location.Cat .. ")"
+    placeChoices[#placeChoices + 1] = label
+    placeByLabel[label] = location
+end
+
+local selectedPlaceLabel = placeChoices[1]
+playerTpSec:Dropdown("Place", {selectedPlaceLabel}, placeChoices, false, function(value)
+    selectedPlaceLabel = value[1]
+end, "Search surface, deep, and special locations", true)
+
+playerTpSec:Button("Teleport to Place", function()
+    local location = selectedPlaceLabel and placeByLabel[selectedPlaceLabel] or nil
+    if not location then
+        Lib:Notify("Place TP", "Select a valid place.", 3, "warning")
+        return
+    end
+    warpTo(location.Position)
+end)
+
+win:AddSettingsTab("cog")
+
+if type(setrobloxinput) == "function" then
+    pcall(function() return setrobloxinput(true) end)
+end
+
+ROD = getHotbarRodName()
+print(string.format("[SOLAR Fisch] Successfully initialized with INS-ui. Detected Rod: %s", ROD ~= "" and ROD or "None"))
