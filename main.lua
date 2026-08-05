@@ -148,7 +148,7 @@ local KNOWN_RODS = {
     "Krampus's Rod", "Precision Rod", "Resourceful Rod", "Toxic Spire Rod",
     "Gardenkeeper Rod", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
     "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
-    "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Hades' Soul-Scythe",
+    "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Noiseform", "Hades' Soul-Scythe",
     "Hades Soul-Scythe", "Hades' Soul Scythe"
 }
 
@@ -159,6 +159,11 @@ local Pinion = { notesCaught = 0, noteCounted = false, resonanceActive = false }
 local Lullaby = { inside = { false, false, false }, lastClickAt = 0 }
 local Migu = { wasVisible = false, fired = false, fireAt = 0 }
 local Split = { lastClickAt = 0 }
+local Noiseform = {
+    bar = nil, baseline = {}, baselineUntil = 0, nextScanAt = 0,
+    warningSignature = nil, warningAt = 0, targetX = nil, targetUntil = 0,
+    zonesVisible = false,
+}
 ROD, ROD_KIND, DreambreakerActive, mouseHeld, mouse2Held = "", "default", false, false, false
 
 -- ==========================================
@@ -308,6 +313,7 @@ local function classifyRod(text)
     if text:find("splitbranch",  1, true) and text:find("twig", 1, true) then return "splitbranch" end
     if text:find("migu",         1, true) then return "migu" end
     if text:find("lullaby",      1, true) then return "lullaby" end
+    if text:find("noiseform",    1, true) then return "noiseform" end
     if text:find("ruinous",      1, true) then return "ruinous" end
     if text:find("hades", 1, true) and (text:find("soul-scythe", 1, true) or text:find("soul scythe", 1, true)) then return "hades_soul_scythe" end
     return "default"
@@ -315,7 +321,7 @@ end
 
 local function toolNameLooksLikeRod(name)
     name = (name or ""):lower(); if name == "" then return false end
-    if name:find("rod", 1, true) or name:find("oath", 1, true) then return true end
+    if name:find("rod", 1, true) or name:find("oath", 1, true) or name:find("noiseform", 1, true) then return true end
     for _, r in ipairs(KNOWN_RODS) do
         if name == r:lower() then return true end
     end
@@ -1026,6 +1032,243 @@ local function readNormalizedReelMetrics(ctx)
     return fishCenter, barCenter, barWidth
 end
 
+local function resetNoiseformState()
+    Noiseform.bar = nil
+    Noiseform.baseline = {}
+    Noiseform.baselineUntil = 0
+    Noiseform.nextScanAt = 0
+    Noiseform.warningSignature = nil
+    Noiseform.warningAt = 0
+    Noiseform.targetX = nil
+    Noiseform.targetUntil = 0
+    Noiseform.zonesVisible = false
+end
+
+local NOISEFORM_SHAPE_NAMES = {
+    "circle", "square", "triangle", "diamond", "cross", "star",
+    "hexagon", "pentagon", "rectangle", "heart",
+}
+
+local function noiseformShapeName(name)
+    name = (name or ""):lower()
+    for _, shape in ipairs(NOISEFORM_SHAPE_NAMES) do
+        if name:find(shape, 1, true) then return shape end
+    end
+    return ""
+end
+
+-- Noiseform flashes the correct shape and then places three differently shaped
+-- zones over the reel. Match the rendered image (or its geometric name) rather
+-- than hard-coding asset IDs, since rod skins use the same mechanic with
+-- different art.
+local function noiseformVisualSignature(inst)
+    if not inst then return nil end
+    local className = tostring(inst.ClassName or "")
+    local shapeName = noiseformShapeName(inst.Name)
+    if className == "ImageLabel" or className == "ImageButton" then
+        local okImage, image = pcall(function() return inst.Image end)
+        if okImage and type(image) == "string" and image ~= "" then
+            local rectOffset, rectSize, imageColor, rotation = "", "", "", 0
+            pcall(function() rectOffset = tostring(inst.ImageRectOffset) end)
+            pcall(function() rectSize = tostring(inst.ImageRectSize) end)
+            pcall(function() imageColor = tostring(inst.ImageColor3) end)
+            pcall(function() rotation = tonumber(inst.Rotation) or 0 end)
+            rotation = math.floor((rotation % 360) / 5 + 0.5) * 5
+            return table.concat({ "image", image, rectOffset, rectSize, imageColor, tostring(rotation) }, "|")
+        end
+    end
+    if className:find("Text", 1, true) or className == "TextButton" then
+        local text = normalizeRodText(readGuiText(inst)):lower()
+        local textShape = noiseformShapeName(text)
+        if textShape ~= "" then return "shape|" .. textShape end
+    end
+    if shapeName ~= "" then return "shape|" .. shapeName end
+    return nil
+end
+
+local function noiseformVisualVisible(inst, reel)
+    local className = tostring(inst.ClassName or "")
+    local transparencyProperty = (className == "ImageLabel" or className == "ImageButton") and "ImageTransparency"
+        or (className:find("Text", 1, true) and "TextTransparency" or nil)
+    if transparencyProperty then
+        local okTransparency, transparency = pcall(function() return inst[transparencyProperty] end)
+        if okTransparency and type(transparency) == "number" and transparency >= 0.98 then return false end
+    end
+    local current = inst
+    for _ = 1, 16 do
+        if not current then return false end
+        if tostring(current.ClassName or "") == "CanvasGroup" then
+            local okGroup, groupTransparency = pcall(function() return current.GroupTransparency end)
+            if okGroup and type(groupTransparency) == "number" and groupTransparency >= 0.98 then return false end
+        end
+        local okVisible, visible = pcall(function() return current.Visible end)
+        if okVisible and type(visible) == "boolean" and not visible then return false end
+        if current == reel then return isScreenGuiEnabled(reel) end
+        local okParent, parent = pcall(function() return current.Parent end)
+        if not okParent then return false end
+        current = parent
+    end
+    return false
+end
+
+local function noiseformIgnoredVisual(inst, ctx, reel)
+    if inst == ctx.fish or inst == ctx.playerbar then return true end
+    local current = inst
+    for _ = 1, 12 do
+        if not current or current == reel then break end
+        if current == ctx.fish or current == ctx.playerbar then return true end
+        local name = (current.Name or ""):lower()
+        if name == "progress" or name == "notecontainer" then return true end
+        local okParent, parent = pcall(function() return current.Parent end)
+        if not okParent then break end
+        current = parent
+    end
+    return false
+end
+
+local function noiseformRelativeBounds(inst, ctx)
+    local okB, barPosition = pcall(function() return ctx.bar.AbsolutePosition end)
+    local okBS, barSize = pcall(function() return ctx.bar.AbsoluteSize end)
+    local okP, position = pcall(function() return inst.AbsolutePosition end)
+    local okS, size = pcall(function() return inst.AbsoluteSize end)
+    if not (okB and okBS and okP and okS and barPosition and barSize and position and size) then return nil end
+    if barSize.X <= 1 or barSize.Y <= 1 or size.X <= 0 or size.Y <= 0 then return nil end
+    return {
+        x = ((position.X + size.X * 0.5) - barPosition.X) / barSize.X,
+        y = ((position.Y + size.Y * 0.5) - barPosition.Y) / barSize.Y,
+        w = size.X / barSize.X,
+        h = size.Y / barSize.Y,
+        area = size.X * size.Y,
+    }
+end
+
+local function noiseformInsideZoneBand(bounds)
+    return bounds
+        and bounds.x >= -0.05 and bounds.x <= 1.05
+        and bounds.y >= -1.25 and bounds.y <= 2.25
+        and bounds.w >= 0.005 and bounds.w <= 0.25
+        and bounds.h >= 0.05 and bounds.h <= 4.0
+end
+
+local function noiseformDistinctZoneCenters(entries)
+    local centers = {}
+    for _, entry in ipairs(entries) do centers[#centers + 1] = entry.bounds.x end
+    table.sort(centers)
+    local count, previous = 0, nil
+    for _, center in ipairs(centers) do
+        if previous == nil or math.abs(center - previous) >= 0.045 then
+            count, previous = count + 1, center
+        end
+    end
+    return count
+end
+
+local function scanNoiseformZones(ctx, nowMs)
+    local reel = getReelGui()
+    if not reel or not ctx or not ctx.bar then return end
+    if Noiseform.bar ~= ctx.bar then
+        resetNoiseformState()
+        Noiseform.bar = ctx.bar
+        Noiseform.baselineUntil = nowMs + 450
+    end
+
+    local ok, descendants = pcall(function() return reel:GetDescendants() end)
+    if not ok or not descendants then return end
+
+    local visible = {}
+    for _, inst in ipairs(descendants) do
+        local signature = noiseformVisualSignature(inst)
+        if signature
+            and noiseformVisualVisible(inst, reel)
+            and not noiseformIgnoredVisual(inst, ctx, reel)
+        then
+            local bounds = noiseformRelativeBounds(inst, ctx)
+            visible[#visible + 1] = { inst = inst, signature = signature, bounds = bounds }
+        end
+    end
+
+    if nowMs <= Noiseform.baselineUntil then
+        for _, entry in ipairs(visible) do Noiseform.baseline[entry.inst] = true end
+        return
+    end
+
+    local dynamic, zoneBand = {}, {}
+    for _, entry in ipairs(visible) do
+        if not Noiseform.baseline[entry.inst] then
+            dynamic[#dynamic + 1] = entry
+            if noiseformInsideZoneBand(entry.bounds) then zoneBand[#zoneBand + 1] = entry end
+        end
+    end
+
+    local signatures = {}
+    for _, entry in ipairs(zoneBand) do signatures[entry.signature] = true end
+    local signatureCount = 0
+    for _ in pairs(signatures) do signatureCount = signatureCount + 1 end
+    local looksLikeZones = signatureCount >= 3 and noiseformDistinctZoneCenters(zoneBand) >= 3
+    local warningIsFresh = Noiseform.warningSignature and nowMs - Noiseform.warningAt <= 4000
+
+    if looksLikeZones and warningIsFresh and signatures[Noiseform.warningSignature] then
+        local match
+        for _, entry in ipairs(zoneBand) do
+            if entry.signature == Noiseform.warningSignature
+                and (not match or entry.bounds.area < match.bounds.area)
+            then
+                match = entry
+            end
+        end
+        if match then
+            Noiseform.targetX = clampn(match.bounds.x, 0, 1)
+            Noiseform.targetUntil = nowMs + 450
+            Noiseform.zonesVisible = true
+            return
+        end
+    end
+
+    if Noiseform.zonesVisible then
+        Noiseform.warningSignature = nil
+        Noiseform.warningAt = 0
+    end
+    Noiseform.zonesVisible = false
+
+    -- Between zone waves there is only one correct-shape warning (flashed
+    -- three times). Star-beam arrows share one signature too, but cannot match
+    -- any of the three distinct zone signatures and are therefore harmless.
+    local dynamicSignatures, dynamicSignatureCount = {}, 0
+    for _, entry in ipairs(dynamic) do
+        if not dynamicSignatures[entry.signature] then
+            dynamicSignatures[entry.signature] = true
+            dynamicSignatureCount = dynamicSignatureCount + 1
+        end
+    end
+    if dynamicSignatureCount > 0 and dynamicSignatureCount <= 2 and not looksLikeZones then
+        local warning
+        for _, entry in ipairs(dynamic) do
+            local area = entry.bounds and entry.bounds.area or 0
+            if not warning or area > warning.area then
+                warning = { signature = entry.signature, area = area }
+            end
+        end
+        if warning then
+            Noiseform.warningSignature = warning.signature
+            Noiseform.warningAt = nowMs
+        end
+    end
+end
+
+local function noiseformAdjust(fishCenter, barCenter, barWidth, ctx)
+    if ROD_KIND ~= "noiseform" then return fishCenter end
+    local nowMs = tick() * 1000
+    if nowMs >= Noiseform.nextScanAt then
+        Noiseform.nextScanAt = nowMs + 35
+        scanNoiseformZones(ctx, nowMs)
+    end
+    if Noiseform.targetX and nowMs <= Noiseform.targetUntil then
+        local halfWidth = math.max(0.001, barWidth or 0) * 0.5
+        return clampn(Noiseform.targetX, halfWidth, 1 - halfWidth)
+    end
+    return fishCenter
+end
+
 Controller = {}
 Controller.__index = Controller
 Controller.new = function()
@@ -1068,6 +1311,8 @@ Controller.GetFishPosition = function(self, ctx)
     if not fishCenter then return nil end
     if ROD_KIND == "pinion" then
         fishCenter = pinionAdjust(fishCenter, barCenter, math.max(0.001, barWidth))
+    elseif ROD_KIND == "noiseform" then
+        fishCenter = noiseformAdjust(fishCenter, barCenter, barWidth, ctx)
     end
     return fishCenter
 end
@@ -1102,6 +1347,11 @@ end
 Controller.GetSpamPositions = function(self, ctx)
     ctx = ctx or getReelBarContext()
     if not (ctx and ctx.fish and ctx.playerbar) then return nil end
+    if ROD_KIND == "noiseform" then
+        local fishCenter, barCenter, barWidth = readNormalizedReelMetrics(ctx)
+        if not fishCenter then return nil end
+        return noiseformAdjust(fishCenter, barCenter, barWidth, ctx), barCenter
+    end
     local fishPosition = readFramePos(ctx.fish)
     local fishSize = readFrameSize(ctx.fish)
     local playerbarPosition = readFramePos(ctx.playerbar)
@@ -1154,7 +1404,11 @@ Controller._metrics = function(self, ctx)
     local fishCenter, barCenter, barWidth = readNormalizedReelMetrics(ctx)
     if not fishCenter then return nil end
     barWidth = (barWidth ~= barWidth or barWidth < 0.001) and 0.001 or barWidth
-    if ROD_KIND == "pinion" then fishCenter = pinionAdjust(fishCenter, barCenter, barWidth) end
+    if ROD_KIND == "pinion" then
+        fishCenter = pinionAdjust(fishCenter, barCenter, barWidth)
+    elseif ROD_KIND == "noiseform" then
+        fishCenter = noiseformAdjust(fishCenter, barCenter, barWidth, ctx)
+    end
     self.obsFish, self.obsBar = fishCenter, barCenter
     return fishCenter, barCenter, barWidth
 end
@@ -1352,6 +1606,7 @@ startMacroCycle = function(preserveSuppression, adoptExistingMinigame)
     Pinion.notesCaught = 0
     Pinion.noteCounted = false
     Pinion.resonanceActive = false
+    resetNoiseformState()
     if not existingMinigame and not Macro.ActivatedUiNav then
         activateUiNav()
         Macro.ActivatedUiNav = true
@@ -1413,6 +1668,7 @@ stopMacroCycle = function(nextPhase)
     Macro.outcomeResolved = false
     Macro.lastShakedAt = 0
     Macro.hadMetricsLastTick = false
+    resetNoiseformState()
     clearMacroPhaseCache()
     Macro.phase = nextPhase or "OFF"
 end
