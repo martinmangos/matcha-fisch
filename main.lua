@@ -41,6 +41,8 @@ MAIN = {
     tracker_mode = "predict", cast_timeout_ms = 15000, pre_cast_delay_ms = 0, post_cast_delay_ms = 150, cast_on_timeout = true,
     completion_threshold = 99.7, shake_interval_ms = 25, watchdog_enabled = true, watchdog_stall_sec = 12, lullaby_mode = "prismatic",
     minimum_cast_power = 5, health_check_enabled = true, health_threshold = 30, perfect_tolerance = 0.6,
+    requiem_rhythm_ms = 450,
+    noiseform_rhythm_ms = 500,
 }
 
 AutoTotem = {
@@ -149,7 +151,7 @@ local KNOWN_RODS = {
     "Gardenkeeper Rod", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
     "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
     "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Noiseform", "Hades' Soul-Scythe",
-    "Hades Soul-Scythe", "Hades' Soul Scythe"
+    "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire"
 }
 
 local LullabyBoxes = {
@@ -159,6 +161,8 @@ local Pinion = { notesCaught = 0, noteCounted = false, resonanceActive = false }
 local Lullaby = { inside = { false, false, false }, lastClickAt = 0 }
 local Migu = { wasVisible = false, fired = false, fireAt = 0 }
 local Split = { lastClickAt = 0 }
+local Requiem = { holding = false, phaseUntil = 0, active = false }
+local NoiseformRhythm = { holding = false, phaseUntil = 0 }
 local Noiseform = {
     bar = nil, baseline = {}, baselineUntil = 0, nextScanAt = 0,
     warningSignature = nil, warningAt = 0, targetX = nil, targetUntil = 0,
@@ -635,14 +639,16 @@ local function releaseMouse(force)
 end
 
 local function holdMouse2()
-    if not mouse2Held and type(mouse2press) == "function" then
+    if mouse2Held then return end
+    if type(mouse2press) == "function" then
         local ok = pcall(mouse2press)
         if ok then mouse2Held = true end
     end
 end
 
 local function releaseMouse2()
-    if mouse2Held and type(mouse2release) == "function" then
+    if not mouse2Held then return end
+    if type(mouse2release) == "function" then
         local ok = pcall(mouse2release)
         if ok then mouse2Held = false end
     end
@@ -1581,6 +1587,95 @@ controller = Controller.new()
 controllerR = Controller.new()
 controllerR.button = "rmb"
 
+-- Requiem grants +5% progress on the START and the END of every input while
+-- the fish is on the bar, but snaps the line outright if inputs come too fast.
+-- Its 0.1 control also makes the player bar ~40% of the whole reel, so there
+-- is a lot of room to work with.
+--
+-- Holding moves the bar right and releasing lets it drift left, so the rhythm
+-- is also the steering. Instead of a blind 50/50 metronome (which oscillates
+-- around the fish and eventually loses it), each half-cycle is stretched or
+-- shortened by the current tracking error: fish to the right -> longer hold,
+-- fish to the left -> longer release. Every phase still respects the minimum
+-- spacing, so it farms both +5% edges without ever spamming.
+--
+-- No public source documents the exact snap threshold in ms and players report
+-- it shifts with ping, so the spacing is a user-tunable slider rather than a
+-- guessed constant. ponytail: fixed asymmetry curve; make it a PID if the
+-- simple linear duty ever proves too coarse.
+local REQUIEM_MAX_PHASE_MS = 900
+-- Only fall back to the normal PID chase when the fish is genuinely near the
+-- bar edge; inside that the rhythm above does the steering itself.
+local REQUIEM_EXIT_MARGIN = 0.88
+local REQUIEM_ENTER_MARGIN = 0.70
+local NOISEFORM_MAX_PHASE_MS = 950
+
+local function resetRhythmState(state)
+    state.holding = false
+    state.phaseUntil = 0
+    if state.active ~= nil then state.active = false end
+end
+
+local function readRhythmMetrics(ctx)
+    local fishCenter, barCenter, barWidth = readNormalizedReelMetrics(ctx)
+    if not fishCenter then return nil end
+    if ROD_KIND == "noiseform" then
+        fishCenter = noiseformAdjust(fishCenter, barCenter, barWidth, ctx)
+    end
+    return fishCenter, barCenter, barWidth
+end
+
+local function runMetronomeReel(ctx, state, minPhaseMs, maxPhaseMs)
+    local fishCenter, barCenter, barWidth = readRhythmMetrics(ctx)
+    if not fishCenter then
+        resetRhythmState(state)
+        releaseMouse()
+        return false
+    end
+
+    local halfBar = math.max(0.001, barWidth) * 0.5
+    local err = fishCenter - barCenter
+    local nowMs = tick() * 1000
+    if nowMs >= state.phaseUntil then
+        state.holding = not state.holding
+        -- duty = share of the cycle spent holding; 0.5 when perfectly centered.
+        local duty = clampn(0.5 + clampn(err / halfBar, -1, 1) * 0.5, 0.15, 0.85)
+        local cycle = minPhaseMs * 2
+        local share = state.holding and duty or (1 - duty)
+        state.phaseUntil = nowMs + clampn(cycle * share, minPhaseMs, maxPhaseMs)
+    end
+    if state.holding then holdMouse() else releaseMouse() end
+    return true
+end
+
+local function handleRequiemReel(ctx)
+    local fishCenter, barCenter, barWidth = readRhythmMetrics(ctx)
+    if not fishCenter then
+        resetRhythmState(Requiem)
+        releaseMouse()
+        return
+    end
+    local halfBar = math.max(0.001, barWidth) * 0.5
+    local err = fishCenter - barCenter
+    local offset = math.abs(err) / halfBar
+    if Requiem.active then
+        if offset > REQUIEM_EXIT_MARGIN then Requiem.active = false end
+    elseif offset <= REQUIEM_ENTER_MARGIN then
+        Requiem.active = true
+    end
+    if not Requiem.active then
+        Requiem.holding = false
+        Requiem.phaseUntil = 0
+        controller:Update(ctx)
+        return
+    end
+    runMetronomeReel(ctx, Requiem, MAIN.requiem_rhythm_ms, REQUIEM_MAX_PHASE_MS)
+end
+
+local function handleNoiseformReel(ctx)
+    runMetronomeReel(ctx, NoiseformRhythm, MAIN.noiseform_rhythm_ms, NOISEFORM_MAX_PHASE_MS)
+end
+
 local function resolveCastThreshold()
     local mode = MAIN.cast_mode
     if mode == "perfect" then return 100.0
@@ -1606,6 +1701,8 @@ startMacroCycle = function(preserveSuppression, adoptExistingMinigame)
     Pinion.notesCaught = 0
     Pinion.noteCounted = false
     Pinion.resonanceActive = false
+    resetRhythmState(Requiem)
+    resetRhythmState(NoiseformRhythm)
     resetNoiseformState()
     if not existingMinigame and not Macro.ActivatedUiNav then
         activateUiNav()
@@ -1668,6 +1765,8 @@ stopMacroCycle = function(nextPhase)
     Macro.outcomeResolved = false
     Macro.lastShakedAt = 0
     Macro.hadMetricsLastTick = false
+    resetRhythmState(Requiem)
+    resetRhythmState(NoiseformRhythm)
     resetNoiseformState()
     clearMacroPhaseCache()
     Macro.phase = nextPhase or "OFF"
@@ -1847,6 +1946,8 @@ Phases = {
             Macro.fishingLostAt = 0
             if MAIN.auto_reel_enabled then
                 if ROD_KIND == "lullaby" then handleLullaby() return end
+                if ROD_KIND == "requiem" then handleRequiemReel(ctx) return end
+                if ROD_KIND == "noiseform" then handleNoiseformReel(ctx) return end
                 if ROD_KIND == "bellona" then
                     local reels = getAllReelContexts()
                     if #reels >= 2 then Macro.bellonaMidX = (reels[1].x + reels[#reels].x) / 2; controller:Update(reels[1]); controllerR:Update(reels[#reels])
@@ -2207,6 +2308,18 @@ mainSec:Dropdown("Fishing Method", {"Method 1 - Predict"}, {"Method 1 - Predict"
     Macro.hadMetricsLastTick = false
     Macro.fishInputReadyAt = 0
     Macro.startupActive = false
+end)
+
+-- The Requiem snap threshold is ping-dependent and undocumented: start high,
+-- lower it until the line starts snapping, then back off a step.
+mainSec:Slider("Requiem Rhythm", 450, 25, 150, 800, "ms", function(value)
+    MAIN.requiem_rhythm_ms = value
+end)
+
+-- Noiseform is much less tolerant of irregular click timing than the normal
+-- controller, so its safer default starts at 120 BPM.
+mainSec:Slider("Noiseform Rhythm", 500, 25, 200, 800, "ms", function(value)
+    MAIN.noiseform_rhythm_ms = value
 end)
 
 mainSec:Toggle("Health Guard", true, function(state)
