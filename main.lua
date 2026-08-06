@@ -1,3 +1,4 @@
+--/thiago
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -148,7 +149,7 @@ local KNOWN_RODS = {
     "Kings Rod", "Wisdom Rod", "Toxinburst Rod", "The Lost Rod",
     "Riptide Rod", "Lucid Rod", "Celestial Rod", "Seasons Rod",
     "Krampus's Rod", "Precision Rod", "Resourceful Rod", "Toxic Spire Rod",
-    "Gardenkeeper Rod", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
+    "Gardenkeeper Rod", "Plaguereaver", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
     "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
     "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Noiseform", "Hades' Soul-Scythe",
     "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire"
@@ -313,6 +314,7 @@ local function classifyRod(text)
     if text:find("onirifalx",    1, true) then return "onirifalx" end
     if text:find("wind elemental", 1, true) then return "wind_elemental" end
     if text:find("dreambreaker", 1, true) then return "dreambreaker" end
+    if text:find("plaguereaver", 1, true) then return "plaguereaver" end
     if text:find("requiem",      1, true) then return "requiem" end
     if text:find("splitbranch",  1, true) and text:find("twig", 1, true) then return "splitbranch" end
     if text:find("migu",         1, true) then return "migu" end
