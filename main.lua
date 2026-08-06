@@ -1,4 +1,3 @@
---/thiago
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -42,6 +41,8 @@ MAIN = {
     tracker_mode = "predict", cast_timeout_ms = 15000, pre_cast_delay_ms = 0, post_cast_delay_ms = 150, cast_on_timeout = true,
     completion_threshold = 99.7, shake_interval_ms = 25, watchdog_enabled = true, watchdog_stall_sec = 12, lullaby_mode = "prismatic",
     minimum_cast_power = 5, health_check_enabled = true, health_threshold = 30, perfect_tolerance = 0.6,
+    fast_catch_enabled = false, fast_catch_threshold = 99.4, fast_catch_grace_ms = 300,
+    fast_catch_suppress_ms = 900, fast_catch_recast_delay_ms = 250,
     requiem_rhythm_ms = 450,
     noiseform_rhythm_ms = 500,
 }
@@ -149,7 +150,7 @@ local KNOWN_RODS = {
     "Kings Rod", "Wisdom Rod", "Toxinburst Rod", "The Lost Rod",
     "Riptide Rod", "Lucid Rod", "Celestial Rod", "Seasons Rod",
     "Krampus's Rod", "Precision Rod", "Resourceful Rod", "Toxic Spire Rod",
-    "Gardenkeeper Rod", "Plaguereaver", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
+    "Gardenkeeper Rod", "Plaguereaver", "Lemonade Serenade", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
     "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
     "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Noiseform", "Hades' Soul-Scythe",
     "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire"
@@ -315,6 +316,7 @@ local function classifyRod(text)
     if text:find("wind elemental", 1, true) then return "wind_elemental" end
     if text:find("dreambreaker", 1, true) then return "dreambreaker" end
     if text:find("plaguereaver", 1, true) then return "plaguereaver" end
+    if text:find("lemonade serenade", 1, true) then return "lemonade_serenade" end
     if text:find("requiem",      1, true) then return "requiem" end
     if text:find("splitbranch",  1, true) and text:find("twig", 1, true) then return "splitbranch" end
     if text:find("migu",         1, true) then return "migu" end
@@ -1811,6 +1813,27 @@ local function resetFishingControl(nowMs)
     Macro.fhLastProg = nil
 end
 
+local function fastCatchActive()
+    return MAIN.fast_catch_enabled == true and not (InstaCatch and InstaCatch.active)
+end
+
+local function resolveCompletionThreshold()
+    if fastCatchActive() then
+        return math.min(MAIN.completion_threshold or 99.7, MAIN.fast_catch_threshold or 99.4)
+    end
+    return MAIN.completion_threshold
+end
+
+local function resolveCatchFinishTiming()
+    if InstaCatch and InstaCatch.active and InstaCatch.fastCycle then
+        return InstaCatch.completionGraceMs, InstaCatch.staleSuppressMs, InstaCatch.recastDelayMs
+    end
+    if fastCatchActive() then
+        return MAIN.fast_catch_grace_ms, MAIN.fast_catch_suppress_ms, MAIN.fast_catch_recast_delay_ms
+    end
+    return 2500, 4000, nil
+end
+
 Phases = {
     Casting = function()
         Macro.progressPercent = ""
@@ -1919,7 +1942,7 @@ Phases = {
         local nowMs = tick() * 1000
         Macro.powerPercent = ""; local visible = reelGuiVisible(); local ctx = visible and getReelBarContext() or nil; local prog = getFishingCompletionPercent()
         Macro.progressPercent = prog and tostring(math.floor(prog + 0.5)) or ""
-        if prog and prog >= MAIN.completion_threshold and not Macro.completionReached then
+        if prog and prog >= resolveCompletionThreshold() and not Macro.completionReached then
             Macro.completionReached = true
             Macro.completionReachedAt = nowMs
         end
@@ -1928,16 +1951,11 @@ Phases = {
             releaseMouse2()
             controller:Reset()
             controllerR:Reset()
-            local fast = InstaCatch and InstaCatch.active and InstaCatch.fastCycle
-            local completionGraceMs = fast and InstaCatch.completionGraceMs or 2500
+            local completionGraceMs, suppressMs, cycleDelayMs = resolveCatchFinishTiming()
             if not visible then
                 finishMinigame(true)
             elseif nowMs - Macro.completionReachedAt >= completionGraceMs then
-                if fast then
-                    finishMinigame(true, InstaCatch.staleSuppressMs, InstaCatch.recastDelayMs)
-                else
-                    finishMinigame(true, 4000)
-                end
+                finishMinigame(true, suppressMs, cycleDelayMs)
             end
             return
         end
@@ -2003,22 +2021,17 @@ Phases = {
         local nowMs = tick() * 1000
         Macro.powerPercent = ""; local root = getTranquilityRoot(); local prog = readTranquilityProgressPercent(root)
         Macro.progressPercent = prog and tostring(math.floor(prog + 0.5)) or ""
-        if prog and prog >= MAIN.completion_threshold and not Macro.completionReached then
+        if prog and prog >= resolveCompletionThreshold() and not Macro.completionReached then
             Macro.completionReached = true
             Macro.completionReachedAt = nowMs
         end
         local container = root and getTranquilityLaneContainer(root) or nil
         if Macro.completionReached then
-            local fast = InstaCatch and InstaCatch.active and InstaCatch.fastCycle
-            local completionGraceMs = fast and InstaCatch.completionGraceMs or 2500
+            local completionGraceMs, suppressMs, cycleDelayMs = resolveCatchFinishTiming()
             if not container then
                 finishMinigame(true)
             elseif nowMs - Macro.completionReachedAt >= completionGraceMs then
-                if fast then
-                    finishMinigame(true, InstaCatch.staleSuppressMs, InstaCatch.recastDelayMs)
-                else
-                    finishMinigame(true, 4000)
-                end
+                finishMinigame(true, suppressMs, cycleDelayMs)
             end
             return
         end
@@ -2299,6 +2312,23 @@ end)
 mainSec:Toggle("Auto Shake", true, function(state) MAIN.auto_shake_enabled = state end)
 
 mainSec:Toggle("Auto Reel", true, function(state) MAIN.auto_reel_enabled = state end)
+
+mainSec:Toggle("Fast Catch", false, function(state)
+    MAIN.fast_catch_enabled = state
+    if state then
+        Lib:Notify("Fast Catch", "Catch-only speedup enabled. Cast settings stay unchanged.", 3, "success")
+    else
+        Lib:Notify("Fast Catch", "Disabled.", 2, "info")
+    end
+end)
+
+mainSec:Slider("Fast Catch Threshold", 99.4, 0.1, 98.5, 99.7, "%", function(value)
+    MAIN.fast_catch_threshold = value
+end)
+
+mainSec:Slider("Fast Catch Grace", 300, 50, 100, 1200, "ms", function(value)
+    MAIN.fast_catch_grace_ms = value
+end)
 
 mainSec:Dropdown("Fishing Method", {"Method 1 - Predict"}, {"Method 1 - Predict", "Method 2 - PWM"}, false, function(value)
     local selected = value[1]
