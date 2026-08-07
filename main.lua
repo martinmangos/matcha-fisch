@@ -14,7 +14,7 @@ end
 
 local MAIN, Macro, TUNE, OFFSETS, VK, Phases, Controller, controller, controllerR
 local ROD, ROD_KIND, DreambreakerActive, mouseHeld, mouse2Held, KILL
-local tapKey, reliableScreenClick, enableRobloxInput, InstaCatch, WaterWalk, AutoTotem
+local tapKey, reliableScreenClick, enableRobloxInput, InstaCatch, FastCatch, WaterWalk, AutoTotem
 local startMacroCycle, stopMacroCycle, clearMacroPhaseCache, macroTick, restoreInstaCatch, fishingMinigameActive, macroHeartbeatConnection
 local playerAddedConnection, playerRemovingConnection
 
@@ -23,6 +23,7 @@ _G.SOLAR_Kill = function()
     KILL = true
     if Macro then Macro.cycleEnabled = false end
     if type(restoreInstaCatch) == "function" then pcall(restoreInstaCatch, true) end
+    if FastCatch and type(FastCatch.restore) == "function" then pcall(FastCatch.restore, true) end
     if WaterWalk then WaterWalk.enabled = false; WaterWalk.levelY = nil end
     if AutoTotem then AutoTotem.enabled = false; AutoTotem.generation = (AutoTotem.generation or 0) + 1 end
     if macroHeartbeatConnection then pcall(function() macroHeartbeatConnection:Disconnect() end); macroHeartbeatConnection = nil end
@@ -41,10 +42,11 @@ MAIN = {
     tracker_mode = "predict", cast_timeout_ms = 15000, pre_cast_delay_ms = 0, post_cast_delay_ms = 150, cast_on_timeout = true,
     completion_threshold = 99.7, shake_interval_ms = 25, watchdog_enabled = true, watchdog_stall_sec = 12, lullaby_mode = "prismatic",
     minimum_cast_power = 5, health_check_enabled = true, health_threshold = 30, perfect_tolerance = 0.6,
-    fast_catch_enabled = false, fast_catch_threshold = 99.4, fast_catch_grace_ms = 300,
+    fast_catch_enabled = false, fast_catch_power = 1.2, fast_catch_threshold = 99.4, fast_catch_grace_ms = 300,
     fast_catch_suppress_ms = 900, fast_catch_recast_delay_ms = 250,
     requiem_rhythm_ms = 450,
     noiseform_rhythm_ms = 500,
+    lemonade_rhythm_ms = 500,
 }
 
 AutoTotem = {
@@ -153,7 +155,8 @@ local KNOWN_RODS = {
     "Gardenkeeper Rod", "Plaguereaver", "Lemonade Serenade", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
     "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
     "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Noiseform", "Hades' Soul-Scythe",
-    "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire"
+    "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire",
+    "Bloomspire", "Bloomspire: Blooming Splendor"
 }
 
 local LullabyBoxes = {
@@ -165,6 +168,7 @@ local Migu = { wasVisible = false, fired = false, fireAt = 0 }
 local Split = { lastClickAt = 0 }
 local Requiem = { holding = false, phaseUntil = 0, active = false }
 local NoiseformRhythm = { holding = false, phaseUntil = 0 }
+local Lemonade = { holding = false, phaseUntil = 0 }
 local Noiseform = {
     bar = nil, baseline = {}, baselineUntil = 0, nextScanAt = 0,
     warningSignature = nil, warningAt = 0, targetX = nil, targetUntil = 0,
@@ -222,7 +226,9 @@ local function instAddr(inst) if not inst then return nil end local ok, a = pcal
 
 local function readMemoryTyped(memType, addr, fallback)
     if not addr or addr <= 4096 or type(memory_read) ~= "function" then return fallback end
-    local ok, v = pcall(function() return memory_read(memType, addr) end)
+    -- pcall(memory_read, ...) instead of pcall(function() ... end): the closure
+    -- form allocated a new function on every read, thousands of times a second.
+    local ok, v = pcall(memory_read, memType, addr)
     return (ok and v) or fallback
 end
 
@@ -238,8 +244,16 @@ local function readUDim2Offset(frame, baseOffset)
     local b = a + baseOffset
     return readFloat(b), readInt(b+4), readFloat(b+8), readInt(b+12)
 end
-local function readFramePos(frame) return readUDim2Offset(frame, OFFSETS.FramePositionX) end
-local function readFrameSize(frame) return readUDim2Offset(frame, OFFSETS.FrameSizeX) end
+
+-- Every caller except readNotePosition uses only the X scale, but the full
+-- UDim2 read costs 4 native memory reads. During the reel minigame that ran
+-- ~20 reads per tick at 100Hz, which is what stalls Matcha's native bridge.
+local function readUDim2ScaleX(frame, baseOffset)
+    local a = instAddr(frame); if not a then return 0 end
+    return readFloat(a + baseOffset)
+end
+local function readFramePos(frame) return readUDim2ScaleX(frame, OFFSETS.FramePositionX) end
+local function readFrameSize(frame) return readUDim2ScaleX(frame, OFFSETS.FrameSizeX) end
 
 local function readBoolProperty(inst, propertyName, offset)
     if not inst then return false end
@@ -309,6 +323,7 @@ local function isTryhardRod(t) return (t or ""):lower():find("tryhard rod", 1, t
 local function classifyRod(text)
     text = (text or ""):lower(); if text == "" then return "default" end
     if text:find("bellona", 1, true) and text:find("waraxe", 1, true) then return "bellona" end
+    if text:find("bloomspire", 1, true) and text:find("blooming splendor", 1, true) then return "blooming_splendor" end
     if text:find("masterline",   1, true) then return "masterline" end
     if text:find("tranquility",  1, true) then return "tranquility" end
     if text:find("pinion",       1, true) then return "pinion" end
@@ -430,7 +445,7 @@ local function getTranquilityRoot() local g = getTranquilityGui() return g and f
 local function getTranquilityLaneContainer(root) root = root or getTranquilityRoot() return root and findChild(root, "LaneContainer") or nil end
 local function getTranquilityHealthFill(root) root = root or getTranquilityRoot(); if not root then return nil end local hb = findChild(root, "HealthBar") return hb and findChild(hb, "Fill") or nil end
 local function readTranquilityProgressPercent(root) local fill = getTranquilityHealthFill(root); return fill and readProgressBarPercent(fill) or nil end
-local function readNotePosition(frame) local x, ox, y, oy = readFramePos(frame) return { sx = x, ox = ox, sy = y, oy = oy } end
+local function readNotePosition(frame) local x, ox, y, oy = readUDim2Offset(frame, OFFSETS.FramePositionX) return { sx = x, ox = ox, sy = y, oy = oy } end
 local function getFishingCompletionPercent() local ctx = getReelProgressContext(); return (ctx and ctx.progressBar) and readProgressBarPercent(ctx.progressBar) or nil end
 
 local function getReelBarContext()
@@ -879,21 +894,26 @@ local function startAutoTotemThread()
     local generation = AutoTotem.generation
     task.spawn(function()
         while not KILL and AutoTotem.enabled and generation == AutoTotem.generation do
-            local day = isDaytime()
-            if AutoTotem.lastCycleWasDay == nil or AutoTotem.lastCycleWasDay ~= day then
-                local selected = day and AutoTotem.dayTotem or AutoTotem.nightTotem
-                if not selected or selected == "None" then
-                    AutoTotem.lastCycleWasDay = day
-                else
-                    local used, reason = useAutoTotem(selected)
-                    if used then
+            local okLoop, errLoop = pcall(function()
+                local day = isDaytime()
+                if AutoTotem.lastCycleWasDay == nil or AutoTotem.lastCycleWasDay ~= day then
+                    local selected = day and AutoTotem.dayTotem or AutoTotem.nightTotem
+                    if not selected or selected == "None" then
                         AutoTotem.lastCycleWasDay = day
-                        Lib:Notify("Auto Totem", selected .. " used for the " .. (day and "day" or "night") .. " cycle.", 3, "success")
-                    elseif os.clock() - AutoTotem.lastMissingNoticeAt >= 20 then
-                        AutoTotem.lastMissingNoticeAt = os.clock()
-                        Lib:Notify("Auto Totem", reason or (selected .. " could not be used."), 4, "warning")
+                    else
+                        local used, reason = useAutoTotem(selected)
+                        if used then
+                            AutoTotem.lastCycleWasDay = day
+                            Lib:Notify("Auto Totem", selected .. " used for the " .. (day and "day" or "night") .. " cycle.", 3, "success")
+                        elseif os.clock() - AutoTotem.lastMissingNoticeAt >= 20 then
+                            AutoTotem.lastMissingNoticeAt = os.clock()
+                            Lib:Notify("Auto Totem", reason or (selected .. " could not be used."), 4, "warning")
+                        end
                     end
                 end
+            end)
+            if not okLoop then
+                warn("[SOLAR auto-totem]", errLoop)
             end
             task.wait(5)
         end
@@ -902,7 +922,7 @@ end
 
 local function robloxActive()
     if type(isrbxactive) ~= "function" then return true end
-    local ok, v = pcall(function() return isrbxactive() end)
+    local ok, v = pcall(isrbxactive)
     return (not ok) or (v ~= false)
 end
 
@@ -930,22 +950,29 @@ end
 
 task.spawn(function()
     while not KILL do
-        if WaterWalk.enabled and robloxActive() then
-            if WaterWalk.levelY == nil then captureWaterWalkLevel() end
-            local character = getCharacterModel()
-            local root = findChild(character, "HumanoidRootPart")
-            if root and WaterWalk.levelY then
-                pcall(function()
-                    local position = root.Position
-                    local velocity = root.AssemblyLinearVelocity
-                    if position.Y <= WaterWalk.levelY + 0.15 and velocity.Y <= 0 then
-                        root.Position = Vector3.new(position.X, WaterWalk.levelY, position.Z)
-                        root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
-                    end
-                end)
+        local waitTime = WaterWalk.enabled and 0.01 or 0.10
+        local okLoop, errLoop = pcall(function()
+            if WaterWalk.enabled and robloxActive() then
+                if WaterWalk.levelY == nil then captureWaterWalkLevel() end
+                local character = getCharacterModel()
+                local root = findChild(character, "HumanoidRootPart")
+                if root and WaterWalk.levelY then
+                    pcall(function()
+                        local position = root.Position
+                        local velocity = root.AssemblyLinearVelocity
+                        if position.Y <= WaterWalk.levelY + 0.15 and velocity.Y <= 0 then
+                            root.Position = Vector3.new(position.X, WaterWalk.levelY, position.Z)
+                            root.AssemblyLinearVelocity = Vector3.new(velocity.X, 0, velocity.Z)
+                        end
+                    end)
+                end
             end
+        end)
+        if not okLoop then
+            warn("[SOLAR water-walk]", errLoop)
+            waitTime = 0.25
         end
-        task.wait(WaterWalk.enabled and 0.01 or 0.10)
+        task.wait(waitTime)
     end
 end)
 
@@ -1613,11 +1640,74 @@ local REQUIEM_MAX_PHASE_MS = 900
 local REQUIEM_EXIT_MARGIN = 0.88
 local REQUIEM_ENTER_MARGIN = 0.70
 local NOISEFORM_MAX_PHASE_MS = 950
+local BLOOMING_SPLENDOR_FINISH_THRESHOLD = 100.0
+local BLOOMING_SPLENDOR_FINISH_GRACE_MS = 3200
+local BLOOMING_SPLENDOR_SUPPRESS_MS = 4500
+
+local function isBloomingSplendorRod()
+    return ROD_KIND == "blooming_splendor"
+end
 
 local function resetRhythmState(state)
     state.holding = false
     state.phaseUntil = 0
     if state.active ~= nil then state.active = false end
+    -- Las gotas rastreadas quedan colgadas de instancias ya destruidas.
+    if state.drops then state.drops = {} end
+end
+
+-- Cada gota de Lemonade es un ImageLabel dentro de juiceContainer, colgando de
+-- reel_bar. El passive la anima asi:
+--     Position.X = lerp(origen, destino, t)
+--     Rotation   = lerp(0, +-180, t)
+-- De ahi t = |Rotation| / 180, exacto. La Y no sirve para sacar t porque vale
+-- 1 - sin(t*pi) y se repite en la subida y en la bajada.
+-- Como X es lineal en t, dos muestras dan la pendiente y el destino se
+-- extrapola a t = 1. Aterrizar dentro de la barra suma DropsProgressOnBar (5)
+-- contra DropsProgressOffBar (1), asi que apuntar ahi vale 5x por gota.
+-- Va como campo de Lemonade y no como local: el chunk esta al limite de 200.
+Lemonade.drops = {}
+
+function Lemonade.adjust(fishCenter, barCenter, barWidth, ctx)
+    local container = ctx and ctx.bar and findChild(ctx.bar, "juiceContainer") or nil
+    if not container then
+        if next(Lemonade.drops) then Lemonade.drops = {} end
+        return fishCenter
+    end
+    local ok, children = pcall(function() return container:GetChildren() end)
+    if not ok or not children then return fishCenter end
+
+    local seen, landing, soonest = {}, nil, -1
+    for _, drop in ipairs(children) do
+        local okRotation, rotation = pcall(function() return drop.Rotation end)
+        if okRotation and type(rotation) == "number" and rotation == rotation then
+            local progress = math.abs(rotation) / 180
+            -- Fuera de (0,1) la gota todavia no arranco o ya aterrizo.
+            if progress > 0.02 and progress < 1.0 then
+                local x = readFramePos(drop)
+                seen[drop] = true
+                local first = Lemonade.drops[drop]
+                if not first then
+                    Lemonade.drops[drop] = { t = progress, x = x }
+                elseif progress - first.t >= 0.08 then
+                    -- Base suficiente para que el ruido no domine la pendiente.
+                    local slope = (x - first.x) / (progress - first.t)
+                    if progress > soonest then
+                        soonest = progress
+                        landing = clampn(x + slope * (1 - progress), 0, 1)
+                    end
+                end
+            end
+        end
+    end
+    for drop in pairs(Lemonade.drops) do
+        if not seen[drop] then Lemonade.drops[drop] = nil end
+    end
+
+    if not landing then return fishCenter end
+    -- La barra tiene que contener el punto de aterrizaje, no rozarlo.
+    local halfWidth = math.max(0.001, barWidth or 0) * 0.5
+    return clampn(landing, halfWidth, 1 - halfWidth)
 end
 
 local function readRhythmMetrics(ctx)
@@ -1625,6 +1715,8 @@ local function readRhythmMetrics(ctx)
     if not fishCenter then return nil end
     if ROD_KIND == "noiseform" then
         fishCenter = noiseformAdjust(fishCenter, barCenter, barWidth, ctx)
+    elseif ROD_KIND == "lemonade_serenade" then
+        fishCenter = Lemonade.adjust(fishCenter, barCenter, barWidth, ctx)
     end
     return fishCenter, barCenter, barWidth
 end
@@ -1707,6 +1799,7 @@ startMacroCycle = function(preserveSuppression, adoptExistingMinigame)
     Pinion.resonanceActive = false
     resetRhythmState(Requiem)
     resetRhythmState(NoiseformRhythm)
+    resetRhythmState(Lemonade)
     resetNoiseformState()
     if not existingMinigame and not Macro.ActivatedUiNav then
         activateUiNav()
@@ -1771,6 +1864,7 @@ stopMacroCycle = function(nextPhase)
     Macro.hadMetricsLastTick = false
     resetRhythmState(Requiem)
     resetRhythmState(NoiseformRhythm)
+    resetRhythmState(Lemonade)
     resetNoiseformState()
     clearMacroPhaseCache()
     Macro.phase = nextPhase or "OFF"
@@ -1814,10 +1908,18 @@ local function resetFishingControl(nowMs)
 end
 
 local function fastCatchActive()
-    return MAIN.fast_catch_enabled == true and not (InstaCatch and InstaCatch.active)
+    return MAIN.fast_catch_enabled == true
+        and FastCatch and FastCatch.active == true
+        and not (InstaCatch and InstaCatch.active)
 end
 
 local function resolveCompletionThreshold()
+    -- Blooming Splendor checks its slash passive every 2 seconds, so ending the
+    -- reel early at 99.x progress cuts off part of the rod's value. Let the
+    -- game resolve the catch naturally unless it truly reaches 100%.
+    if isBloomingSplendorRod() then
+        return BLOOMING_SPLENDOR_FINISH_THRESHOLD
+    end
     if fastCatchActive() then
         return math.min(MAIN.completion_threshold or 99.7, MAIN.fast_catch_threshold or 99.4)
     end
@@ -1825,6 +1927,9 @@ local function resolveCompletionThreshold()
 end
 
 local function resolveCatchFinishTiming()
+    if isBloomingSplendorRod() then
+        return BLOOMING_SPLENDOR_FINISH_GRACE_MS, BLOOMING_SPLENDOR_SUPPRESS_MS, nil
+    end
     if InstaCatch and InstaCatch.active and InstaCatch.fastCycle then
         return InstaCatch.completionGraceMs, InstaCatch.staleSuppressMs, InstaCatch.recastDelayMs
     end
@@ -1968,6 +2073,17 @@ Phases = {
                 if ROD_KIND == "lullaby" then handleLullaby() return end
                 if ROD_KIND == "requiem" then handleRequiemReel(ctx) return end
                 if ROD_KIND == "noiseform" then handleNoiseformReel(ctx) return end
+                -- Lemonade Serenade carga mientras la barra va a la derecha y dispara
+                -- floor(currentCharge) gotas al soltar. Con el PID normal la carga nunca
+                -- llega a 1 y el rod no dispara ni una gota, por eso necesita fases largas.
+                -- Cada gota cae en un destino aleatorio 0.1-0.9: dentro de la barra suma
+                -- DropsProgressOnBar (5), fuera solo DropsProgressOffBar (1). Cargar achica
+                -- la barra hasta -MaxControlLoss (0.3), de ahi el techo de 1200ms.
+                -- Constante y handler van inline: el chunk esta al limite de 200 locals.
+                if ROD_KIND == "lemonade_serenade" then
+                    runMetronomeReel(ctx, Lemonade, MAIN.lemonade_rhythm_ms, 1200)
+                    return
+                end
                 if ROD_KIND == "bellona" then
                     local reels = getAllReelContexts()
                     if #reels >= 2 then Macro.bellonaMidX = (reels[1].x + reels[#reels].x) / 2; controller:Update(reels[1]); controllerR:Update(reels[#reels])
@@ -2243,30 +2359,45 @@ end)
 
 task.spawn(function()
     while not KILL do
-        local okR, r = pcall(getHotbarRodName); if okR and type(r) == "string" and r ~= "" then ROD = r end
-        local kind, okT, toolName = "default", pcall(getEquippedToolName)
-        if okT and toolName and toolName ~= "" then local okK, k = pcall(classifyRod, toolName); if okK and k then kind = k end end
-        if kind == "default" then local okH, k2 = pcall(classifyRod, ROD); if okH and k2 then kind = k2 end end
-        if kind == "masterline" then
-            local pg = getPlayerGui(); local hud = pg and findChild(pg, "hud"); local sf = hud and (findChild(hud, "Frame") and findChild(findChild(hud, "Frame"), "safezone") or findChild(hud, "safezone"))
-            local statuses, mline = sf and findChild(sf, "statuses") or nil, nil
-            if statuses then
-                local ok, kids = pcall(function() return statuses:GetChildren() end)
-                if ok and kids then for _, c in ipairs(kids) do if c.Name:lower():sub(1, 10) == "masterline" then mline = c; break end end end
-            end
-            if mline then
-                local tooltip = findChild(mline, "tooltip")
-                local text = normalizeRodText(readGuiText(tooltip))
-                for line in text:gmatch("[^\n]+") do
-                    line = line:gsub("^%s*(.-)%s*$", "%1")
-                    local k = classifyRod(line); if k ~= "default" and k ~= "masterline" then kind = k break end
+        local okLoop, errLoop = pcall(function()
+            local okR, r = pcall(getHotbarRodName); if okR and type(r) == "string" and r ~= "" then ROD = r end
+            local kind, okT, toolName = "default", pcall(getEquippedToolName)
+            if okT and toolName and toolName ~= "" then local okK, k = pcall(classifyRod, toolName); if okK and k then kind = k end end
+            if kind == "default" then local okH, k2 = pcall(classifyRod, ROD); if okH and k2 then kind = k2 end end
+            if kind == "masterline" then
+                local pg = getPlayerGui(); local hud = pg and findChild(pg, "hud"); local sf = hud and (findChild(hud, "Frame") and findChild(findChild(hud, "Frame"), "safezone") or findChild(hud, "safezone"))
+                local statuses, mline = sf and findChild(sf, "statuses") or nil, nil
+                if statuses then
+                    local ok, kids = pcall(function() return statuses:GetChildren() end)
+                    if ok and kids then for _, c in ipairs(kids) do if c.Name:lower():sub(1, 10) == "masterline" then mline = c; break end end end
+                end
+                if mline then
+                    local tooltip = findChild(mline, "tooltip")
+                    local text = normalizeRodText(readGuiText(tooltip))
+                    for line in text:gmatch("[^\n]+") do
+                        line = line:gsub("^%s*(.-)%s*$", "%1")
+                        local k = classifyRod(line); if k ~= "default" and k ~= "masterline" then kind = k break end
+                    end
                 end
             end
+            ROD_KIND, DreambreakerActive = kind, (kind == "dreambreaker")
+        end)
+        if not okLoop then
+            warn("[SOLAR rod-detector]", errLoop)
         end
-        ROD_KIND, DreambreakerActive = kind, (kind == "dreambreaker")
         task.wait(1.5)
     end
 end)
+
+FastCatch = {
+    cache = nil,
+    originals = nil,
+    active = false,
+    activationPending = false,
+    activationGeneration = 0,
+    power = MAIN.fast_catch_power,
+    suppressToggleCallback = false,
+}
 
 local win = Lib:CreateWindow({ title = "Fisch Automated", subtitle = "SOLAR v1.7", size = Vector2.new(500, 420), menuKey = "p", autoSave = true, rowLines = true })
 win:SetKeybindOverlay(true)
@@ -2313,12 +2444,29 @@ mainSec:Toggle("Auto Shake", true, function(state) MAIN.auto_shake_enabled = sta
 
 mainSec:Toggle("Auto Reel", true, function(state) MAIN.auto_reel_enabled = state end)
 
-mainSec:Toggle("Fast Catch", false, function(state)
+FastCatch.toggle = mainSec:Toggle("Fast Catch", false, function(state)
+    if FastCatch and FastCatch.suppressToggleCallback then return end
     MAIN.fast_catch_enabled = state
     if state then
-        Lib:Notify("Fast Catch", "Catch-only speedup enabled. Cast settings stay unchanged.", 3, "success")
-    else
-        Lib:Notify("Fast Catch", "Disabled.", 2, "info")
+        if type(getgc) ~= "function" or type(applygc) ~= "function" then
+            Lib:Notify("Warning", "getgc/applygc are required for real Fast Catch.", 3, "warning")
+            if FastCatch and type(FastCatch.setToggleVisual) == "function" then FastCatch.setToggleVisual(false) end
+            return
+        end
+        if FastCatch and type(FastCatch.activateAsync) == "function" then
+            FastCatch.activateAsync()
+        end
+    elseif FastCatch and type(FastCatch.deactivate) == "function" then
+        FastCatch.deactivate(false)
+    end
+end)
+
+mainSec:Slider("Fast Catch Power", 1.2, 0.05, 1, 2, "x", function(value)
+    value = clampn(tonumber(value) or 1.2, 1, 2)
+    MAIN.fast_catch_power = value
+    if FastCatch then FastCatch.power = value end
+    if FastCatch and FastCatch.active and type(FastCatch.applyPower) == "function" then
+        FastCatch.applyPower()
     end
 end)
 
@@ -2354,6 +2502,13 @@ mainSec:Slider("Noiseform Rhythm", 500, 25, 200, 800, "ms", function(value)
     MAIN.noiseform_rhythm_ms = value
 end)
 
+-- Minimo por fase = cuanto se mantiene el click cargando. A DropsPerSecond 2-3,
+-- 500ms ~ 1 gota por ciclo y 1000ms ~ 2-3. Subir suma gotas por disparo pero
+-- achica mas la barra mientras cargas; bajar de ~350ms no dispara ninguna.
+mainSec:Slider("Lemonade Rhythm", 500, 25, 250, 1500, "ms", function(value)
+    MAIN.lemonade_rhythm_ms = value
+end)
+
 mainSec:Toggle("Health Guard", true, function(state)
     MAIN.health_check_enabled = state
     Macro.lowHealthNotified = false
@@ -2363,6 +2518,9 @@ mainSec:Slider("Health Guard Threshold", 30, 5, 5, 90, "%", function(value)
     MAIN.health_threshold = value
 end)
 
+-- Keep these helper locals scoped so the large Matcha chunk stays below Lua's
+-- 200 local-register limit.
+do
 local instaSec = mainTab:Section("Insta Catch", "Right", "GC speed and fast-cycle settings")
 
 local savedInstaWarm = type(_G.SOLAR_InstaCatchWarm) == "table" and _G.SOLAR_InstaCatchWarm or nil
@@ -2456,6 +2614,173 @@ local function applyInstaCatchValues(cache, values)
         return applygc(cache, values)
     end)
     return ok and type(changed) == "number" and changed > 0, changed or 0
+end
+
+FastCatch.applyPower = function()
+    if not FastCatch or not FastCatch.cache or type(applygc) ~= "function" then return false, 0 end
+    local power = clampn(tonumber(FastCatch.power or MAIN.fast_catch_power) or 1.2, 1, 2)
+    local originals = FastCatch.originals or {}
+    local baseProgress = tonumber(originals.progressefficiency) or 1
+    local baseLoss = tonumber(originals.progressLossMultiplier) or 1
+    local ok, changed = pcall(function()
+        return applygc(FastCatch.cache, {
+            progressefficiency = baseProgress * power,
+            progressLossMultiplier = baseLoss,
+        })
+    end)
+    return ok and type(changed) == "number" and changed > 0, changed or 0
+end
+
+FastCatch.clearRestoreState = function()
+    if FastCatch then
+        FastCatch.cache, FastCatch.originals = nil, nil
+    end
+    _G.SOLAR_FastCatchRestore = nil
+end
+
+FastCatch.setToggleVisual = function(state)
+    task.defer(function()
+        if not FastCatch.toggle or FastCatch.toggle:Get() == state then return end
+        if FastCatch then FastCatch.suppressToggleCallback = true end
+        FastCatch.toggle:Set(state)
+        if FastCatch then FastCatch.suppressToggleCallback = false end
+    end)
+end
+
+FastCatch.activationWanted = function(generation)
+    return not KILL
+        and FastCatch
+        and FastCatch.activationGeneration == generation
+        and FastCatch.toggle
+        and FastCatch.toggle:Get() == true
+        and not (InstaCatch and (InstaCatch.active or InstaCatch.activationPending))
+end
+
+FastCatch.restore = function(silent)
+    local saved = type(_G.SOLAR_FastCatchRestore) == "table" and _G.SOLAR_FastCatchRestore or nil
+    local cache = FastCatch and (FastCatch.cache or (saved and saved.cache)) or nil
+    local originals = FastCatch and (FastCatch.originals or (saved and saved.originals)) or nil
+    if not cache or not originals then
+        if FastCatch then FastCatch.active = false end
+        return false, 0
+    end
+
+    local restored, changed = applyInstaCatchValues(cache, originals)
+    if not restored and type(getgc) == "function" then
+        local ok, freshCache = pcall(function()
+            return getgc(INSTA_CATCH_KEYS)
+        end)
+        if ok and type(freshCache) == "table" and #freshCache > 0 then
+            restored, changed = applyInstaCatchValues(freshCache, originals)
+        end
+    end
+
+    if restored then
+        FastCatch.active = false
+        FastCatch.activationPending = false
+        MAIN.fast_catch_enabled = false
+        FastCatch.clearRestoreState()
+        if not silent then
+            Lib:Notify("Fast Catch", string.format("Disabled (%d original values restored)", changed), 2, "info")
+        end
+        return true, changed
+    end
+
+    FastCatch.active = true
+    if not silent then
+        Lib:Notify("Warning", "Fast Catch could not restore its original values. Rejoin once to reset them.", 4, "warning")
+    end
+    return false, changed or 0
+end
+
+FastCatch.deactivate = function(silent)
+    if FastCatch and FastCatch.activationPending and not FastCatch.active then
+        FastCatch.activationGeneration = FastCatch.activationGeneration + 1
+        FastCatch.activationPending = false
+        MAIN.fast_catch_enabled = false
+        if not silent then Lib:Notify("Fast Catch", "Activation cancelled.", 2, "info") end
+        return true
+    end
+    local hadSavedState = FastCatch and (FastCatch.cache ~= nil or type(_G.SOLAR_FastCatchRestore) == "table")
+    local restored = FastCatch.restore(silent)
+    if not restored and not hadSavedState then
+        if FastCatch then FastCatch.active = false end
+        if not silent then Lib:Notify("Fast Catch", "Disabled.", 2, "info") end
+        return true
+    elseif not restored then
+        MAIN.fast_catch_enabled = true
+        FastCatch.setToggleVisual(true)
+        return false
+    end
+    FastCatch.setToggleVisual(false)
+    return true
+end
+
+FastCatch.finishActivation = function(cache, originals, generation)
+    if not FastCatch.activationWanted(generation) then return false end
+    FastCatch.cache, FastCatch.originals = cache, originals
+    _G.SOLAR_FastCatchRestore = { cache = cache, originals = originals }
+    local applied, changed = FastCatch.applyPower()
+    if not applied then
+        FastCatch.clearRestoreState()
+        return false
+    end
+
+    FastCatch.active = true
+    FastCatch.activationPending = false
+    MAIN.fast_catch_enabled = true
+    Lib:Notify("Fast Catch", string.format("Enabled (%d values changed)", changed), 2, "success")
+    return true
+end
+
+FastCatch.activateAsync = function()
+    if not FastCatch then return end
+    if InstaCatch and (InstaCatch.active or InstaCatch.activationPending) then
+        Lib:Notify("Fast Catch", "Disable Insta Catch first; both use the same GC values.", 4, "warning")
+        MAIN.fast_catch_enabled = false
+        FastCatch.setToggleVisual(false)
+        return
+    end
+    if FastCatch.active or FastCatch.activationPending then return end
+
+    FastCatch.activationGeneration = FastCatch.activationGeneration + 1
+    local generation = FastCatch.activationGeneration
+    FastCatch.activationPending = true
+
+    task.spawn(function()
+        if Macro.cycleEnabled and (Macro.phase == "FISHING" or Macro.phase == "TRANQUILITY") then
+            Lib:Notify("Fast Catch", "Queued until the current catch finishes to avoid a GC hitch.", 3, "info")
+            repeat
+                task.wait(0.05)
+            until not FastCatch.activationWanted(generation)
+                or not Macro.cycleEnabled
+                or (Macro.phase ~= "FISHING" and Macro.phase ~= "TRANQUILITY")
+        end
+        if not FastCatch.activationWanted(generation) then
+            FastCatch.activationPending = false
+            return
+        end
+
+        local cache, originals, scanError = scanInstaCatchState()
+        if not FastCatch.activationWanted(generation) then
+            FastCatch.activationPending = false
+            return
+        end
+        if not cache then
+            FastCatch.activationPending = false
+            MAIN.fast_catch_enabled = false
+            Lib:Notify("Warning", (scanError or "Fast Catch could not scan its values."):gsub("Insta Catch", "Fast Catch"), 4, "warning")
+            FastCatch.setToggleVisual(false)
+            return
+        end
+
+        if not FastCatch.finishActivation(cache, originals, generation) then
+            FastCatch.activationPending = false
+            MAIN.fast_catch_enabled = false
+            Lib:Notify("Warning", "Fast Catch could not apply its values.", 3, "warning")
+            FastCatch.setToggleVisual(false)
+        end
+    end)
 end
 
 restoreInstaCatch = function(silent)
@@ -2591,6 +2916,14 @@ instaCatchToggle = instaSec:Toggle("Insta Catch", false, function(state)
             setInstaCatchToggleVisual(false)
             return
         end
+        if FastCatch and (FastCatch.active or FastCatch.activationPending) and type(FastCatch.deactivate) == "function" then
+            local restored = FastCatch.deactivate(true)
+            if not restored then
+                Lib:Notify("Warning", "Disable Fast Catch first; its GC values could not be restored.", 4, "warning")
+                setInstaCatchToggleVisual(false)
+                return
+            end
+        end
         if InstaCatch.active or InstaCatch.activationPending then return end
         activateInstaCatchAsync()
     else
@@ -2610,6 +2943,7 @@ instaCatchToggle = instaSec:Toggle("Insta Catch", false, function(state)
     end
 end)
 instaCatchToggle:AddKeybind("f4", "Toggle")
+end
 
 local totemTab = win:Tab("Totems & TP", "map-pin")
 local totemSec = totemTab:Section("Automatic Totems", "Left", "Uses one totem when the day/night cycle changes")
@@ -2723,14 +3057,19 @@ end
 
 local function refreshPlayerDropdown(excludedName)
     if KILL or not playerDropdown then return end
-    local choices = getPlayerChoices(excludedName)
-    local selectedStillExists = selectedPlayerName and selectedPlayerName ~= excludedName
-        and Players:FindFirstChild(selectedPlayerName) ~= nil
-    if not selectedStillExists then
-        selectedPlayerName = choices[1] ~= NO_PLAYER_CHOICE and choices[1] or nil
+    local okRefresh, errRefresh = pcall(function()
+        local choices = getPlayerChoices(excludedName)
+        local selectedStillExists = selectedPlayerName and selectedPlayerName ~= excludedName
+            and Players:FindFirstChild(selectedPlayerName) ~= nil
+        if not selectedStillExists then
+            selectedPlayerName = choices[1] ~= NO_PLAYER_CHOICE and choices[1] or nil
+        end
+        playerDropdown:UpdateChoices(choices)
+        playerDropdown:Set({selectedPlayerName or NO_PLAYER_CHOICE})
+    end)
+    if not okRefresh then
+        warn("[SOLAR player-dropdown]", errRefresh)
     end
-    playerDropdown:UpdateChoices(choices)
-    playerDropdown:Set({selectedPlayerName or NO_PLAYER_CHOICE})
 end
 
 local playerTpSec = totemTab:Section("Teleports", "Right", "Players and saved places")
@@ -2766,7 +3105,9 @@ pcall(function()
     local signal = Players.PlayerAdded
     if signal then
         playerAddedConnection = signal:Connect(function()
-            task.defer(refreshPlayerDropdown)
+            task.defer(function()
+                pcall(refreshPlayerDropdown)
+            end)
         end)
     end
 end)
@@ -2775,8 +3116,10 @@ pcall(function()
     local signal = Players.PlayerRemoving
     if signal then
         playerRemovingConnection = signal:Connect(function(player)
-            if selectedPlayerName == player.Name then selectedPlayerName = nil end
-            refreshPlayerDropdown(player.Name)
+            pcall(function()
+                if selectedPlayerName == player.Name then selectedPlayerName = nil end
+                refreshPlayerDropdown(player.Name)
+            end)
         end)
     end
 end)
@@ -2784,11 +3127,16 @@ end)
 task.spawn(function()
     local previousSignature = table.concat(initialPlayerChoices, "\0")
     while not KILL do
-        local choices = getPlayerChoices()
-        local signature = table.concat(choices, "\0")
-        if signature ~= previousSignature then
-            previousSignature = signature
-            refreshPlayerDropdown()
+        local okLoop, errLoop = pcall(function()
+            local choices = getPlayerChoices()
+            local signature = table.concat(choices, "\0")
+            if signature ~= previousSignature then
+                previousSignature = signature
+                refreshPlayerDropdown()
+            end
+        end)
+        if not okLoop then
+            warn("[SOLAR player-poll]", errLoop)
         end
         task.wait(1)
     end
