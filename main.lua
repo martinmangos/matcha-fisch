@@ -2529,6 +2529,7 @@ InstaCatch = {
     originals = nil,
     warmCache = savedInstaWarm and savedInstaWarm.cache or nil,
     warmOriginals = savedInstaWarm and savedInstaWarm.originals or nil,
+    warmGroups = savedInstaWarm and savedInstaWarm.groups or nil,
     active = false,
     activationPending = false,
     activationGeneration = 0,
@@ -2572,18 +2573,18 @@ end)
 local instaCatchToggle
 local INSTA_CATCH_KEYS = { "progressefficiency", "progressLossMultiplier" }
 
-local function saveInstaCatchWarmState(cache, originals)
-    InstaCatch.warmCache, InstaCatch.warmOriginals = cache, originals
-    _G.SOLAR_InstaCatchWarm = { cache = cache, originals = originals }
+local function saveInstaCatchWarmState(cache, originals, groups)
+    InstaCatch.warmCache, InstaCatch.warmOriginals, InstaCatch.warmGroups = cache, originals, groups
+    _G.SOLAR_InstaCatchWarm = { cache = cache, originals = originals, groups = groups }
 end
 
 local function clearInstaCatchWarmState()
-    InstaCatch.warmCache, InstaCatch.warmOriginals = nil, nil
+    InstaCatch.warmCache, InstaCatch.warmOriginals, InstaCatch.warmGroups = nil, nil, nil
     _G.SOLAR_InstaCatchWarm = nil
 end
 
 local function clearInstaCatchRestoreState()
-    InstaCatch.cache, InstaCatch.originals = nil, nil
+    InstaCatch.cache, InstaCatch.originals, InstaCatch.groups = nil, nil, nil
     _G.SOLAR_InstaCatchRestore = nil
 end
 
@@ -2616,6 +2617,38 @@ local function applyInstaCatchValues(cache, values)
     return ok and type(changed) == "number" and changed > 0, changed or 0
 end
 
+-- applygc writes ONE value to every entry sharing a key, so the flat
+-- originals[key] map cannot restore a game that stores different values per
+-- rod/fish: turning the toggle off stamped the first entry's value onto all of
+-- them. Snapshot the pre-change entries grouped by their own value and restore
+-- each group with its own applygc call, using the group's own sub-cache.
+InstaCatch.snapshotGroups = function(cache)
+    local groups, byId = {}, {}
+    for _, entry in ipairs(cache or {}) do
+        if entry.type == "number" then
+            local id = entry.key .. "\0" .. tostring(entry.value)
+            local group = byId[id]
+            if not group then
+                group = { key = entry.key, value = entry.value, cache = {} }
+                byId[id] = group
+                groups[#groups + 1] = group
+            end
+            group.cache[#group.cache + 1] = entry
+        end
+    end
+    return groups
+end
+
+InstaCatch.restoreGroups = function(groups)
+    if type(groups) ~= "table" or #groups == 0 then return false, 0 end
+    local total = 0
+    for _, group in ipairs(groups) do
+        local _, changed = applyInstaCatchValues(group.cache, { [group.key] = group.value })
+        total = total + changed
+    end
+    return total > 0, total
+end
+
 FastCatch.applyPower = function()
     if not FastCatch or not FastCatch.cache or type(applygc) ~= "function" then return false, 0 end
     local power = clampn(tonumber(FastCatch.power or MAIN.fast_catch_power) or 1.2, 1, 2)
@@ -2633,7 +2666,7 @@ end
 
 FastCatch.clearRestoreState = function()
     if FastCatch then
-        FastCatch.cache, FastCatch.originals = nil, nil
+        FastCatch.cache, FastCatch.originals, FastCatch.groups = nil, nil, nil
     end
     _G.SOLAR_FastCatchRestore = nil
 end
@@ -2665,7 +2698,9 @@ FastCatch.restore = function(silent)
         return false, 0
     end
 
-    local restored, changed = applyInstaCatchValues(cache, originals)
+    local groups = FastCatch.groups or (saved and saved.groups)
+    local restored, changed = InstaCatch.restoreGroups(groups)
+    if not restored then restored, changed = applyInstaCatchValues(cache, originals) end
     if not restored and type(getgc) == "function" then
         local ok, freshCache = pcall(function()
             return getgc(INSTA_CATCH_KEYS)
@@ -2718,8 +2753,9 @@ end
 
 FastCatch.finishActivation = function(cache, originals, generation)
     if not FastCatch.activationWanted(generation) then return false end
-    FastCatch.cache, FastCatch.originals = cache, originals
-    _G.SOLAR_FastCatchRestore = { cache = cache, originals = originals }
+    local groups = InstaCatch.snapshotGroups(cache)
+    FastCatch.cache, FastCatch.originals, FastCatch.groups = cache, originals, groups
+    _G.SOLAR_FastCatchRestore = { cache = cache, originals = originals, groups = groups }
     local applied, changed = FastCatch.applyPower()
     if not applied then
         FastCatch.clearRestoreState()
@@ -2789,23 +2825,30 @@ restoreInstaCatch = function(silent)
     local originals = InstaCatch.originals or (saved and saved.originals)
     if not cache or not originals then return false, 0 end
 
-    local restoredCache = cache
-    local restored, changed = applyInstaCatchValues(cache, originals)
+    local groups = InstaCatch.groups or (saved and saved.groups)
+    local restored, changed = InstaCatch.restoreGroups(groups)
+    if not restored then restored, changed = applyInstaCatchValues(cache, originals) end
 
-    -- Cached GC addresses can become stale after a respawn or rod change.
+    -- Cached GC addresses can become stale after a respawn or rod change. A
+    -- fresh cache holds the boosted values, so it cannot seed the warm state:
+    -- drop it and let the next enable rescan the restored originals.
     if not restored and originals and type(getgc) == "function" then
         local ok, freshCache = pcall(function()
             return getgc({ "progressefficiency", "progressLossMultiplier" })
         end)
         if ok and type(freshCache) == "table" and #freshCache > 0 then
             restored, changed = applyInstaCatchValues(freshCache, originals)
-            if restored then restoredCache = freshCache end
+            if restored then groups, cache = nil, nil end
         end
     end
 
     if restored then
         InstaCatch.active = false
-        saveInstaCatchWarmState(restoredCache, originals)
+        if groups and cache then
+            saveInstaCatchWarmState(cache, originals, groups)
+        else
+            clearInstaCatchWarmState()
+        end
         clearInstaCatchRestoreState()
         if not silent then
             Lib:Notify("Insta Catch", string.format("Disabled (%d original values restored)", changed), 2, "info")
@@ -2836,10 +2879,11 @@ local function instaCatchActivationWanted(generation)
         and instaCatchToggle:Get() == true
 end
 
-local function finishInstaCatchActivation(cache, originals, generation)
+local function finishInstaCatchActivation(cache, originals, generation, groups)
     if not instaCatchActivationWanted(generation) then return false end
-    InstaCatch.cache, InstaCatch.originals = cache, originals
-    _G.SOLAR_InstaCatchRestore = { cache = cache, originals = originals }
+    groups = groups or InstaCatch.snapshotGroups(cache)
+    InstaCatch.cache, InstaCatch.originals, InstaCatch.groups = cache, originals, groups
+    _G.SOLAR_InstaCatchRestore = { cache = cache, originals = originals, groups = groups }
     local applied, changed = applyInstaCatchPower()
     if not applied then
         clearInstaCatchRestoreState()
@@ -2848,7 +2892,7 @@ local function finishInstaCatchActivation(cache, originals, generation)
 
     InstaCatch.active = true
     InstaCatch.activationPending = false
-    saveInstaCatchWarmState(cache, originals)
+    saveInstaCatchWarmState(cache, originals, groups)
     Lib:Notify("Insta Catch", string.format("Enabled (%d values changed)", changed), 2, "success")
     return true
 end
@@ -2862,7 +2906,7 @@ local function activateInstaCatchAsync()
         local cache, originals = InstaCatch.warmCache, InstaCatch.warmOriginals
         local scanError
         if cache and originals then
-            if finishInstaCatchActivation(cache, originals, generation) then return end
+            if finishInstaCatchActivation(cache, originals, generation, InstaCatch.warmGroups) then return end
             clearInstaCatchWarmState()
             if not instaCatchActivationWanted(generation) then
                 InstaCatch.activationPending = false
