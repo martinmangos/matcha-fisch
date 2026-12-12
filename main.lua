@@ -3,7 +3,108 @@ local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
-local Lib = loadstring(game:HttpGet("https://raw.githubusercontent.com/neaxusxgod-png/INS-ui/main/uilib.min.lua"))() or INSui
+-- SlopUI behind the small window/tab/section API the rest of the script uses.
+local Lib = (function()
+    -- Matcha's loadstring drops the chunk's return value, so capture it in a global
+    loadstring("_G.SOLAR_SlopUI = (function() " .. game:HttpGet("https://raw.githubusercontent.com/TheToxicDog/SlopUI/main/SlopUI.lua") .. "\nend)()")()
+    local slop = _G.SOLAR_SlopUI
+    if _G.SOLAR_Window then pcall(function() _G.SOLAR_Window:Destroy() end) end
+
+    -- toggles that start something are never saved, so a reload stays idle
+    local SAVED_TOGGLES = { ["Auto Cast"] = true, ["Auto Shake"] = true, ["Auto Reel"] = true, ["Health Guard"] = true, ["Fast Insta Cycle"] = true }
+    local lib, window = {}, nil
+
+    local function makeSection(tab)
+        local section = {}
+        function section:Toggle(name, default, callback)
+            local el = tab:CreateToggle({ name = name, currentValue = default, flag = SAVED_TOGGLES[name] and name or nil, callback = callback })
+            local row = {}
+            function row:Get() return el.CurrentValue end
+            function row:Set(value) el.CurrentValue = value and true or false end -- visual only
+            function row:AddKeybind(key)
+                tab:CreateKeybind({ name = name .. " key", currentKeybind = key, flag = name .. " key",
+                    callback = function() el:Set(not el.CurrentValue) end })
+                return row
+            end
+            return row
+        end
+        function section:Slider(name, default, step, min, max, suffix, callback)
+            tab:CreateSlider({ name = name, range = { min, max }, increment = step, currentValue = default, suffix = suffix, flag = name, callback = callback })
+        end
+        function section:Dropdown(name, default, choices, _, callback)
+            local el = tab:CreateDropdown({ name = name, options = choices, currentOption = default[1],
+                flag = name ~= "Player" and name or nil, callback = function(value) callback({ value }) end })
+            local row = {}
+            function row:UpdateChoices(list) el:Refresh(list) end
+            function row:Set(value) el:Set(value, true) end
+            return row
+        end
+        function section:Button(name, callback) tab:CreateButton({ name = name, callback = callback }) end
+        return section
+    end
+
+    -- Matcha has no wheel input: a wheel step zooms the camera (x0.79), so read that as scroll and
+    -- send the steps back once the wheel rests. Method from panikew/astral_lib.
+    -- shortcut: no wheel in first person or at max zoom; drag the scrollbar or use PageUp/PageDown.
+    local function wheelLoop(win)
+        local camera, player = workspace.CurrentCamera, game:GetService("Players").LocalPlayer
+        local mouse = player:GetMouse()
+        local prev, rest, pending, lastAt, muteUntil, lastTime = nil, 0, 0, 0, 0, os.clock()
+        while not win.destroyed do
+            local now, tab = os.clock(), win.activeTab
+            local over = win.visible and not win.minimized and tab and tab.maxScroll > 2
+                and mouse.X >= win.x and mouse.X <= win.x + win.w and mouse.Y >= win.y and mouse.Y <= win.y + win.h
+            if pending ~= 0 and (not over or now - lastAt > 0.8) then
+                mousescroll(-pending)
+                pending, rest, muteUntil = 0, 0, now + 0.35
+            end
+            local head = over and player.Character and player.Character:FindFirstChild("Head")
+            local distance = head and (camera.Position - head.Position).Magnitude
+            if not distance or distance < 1.5 then
+                prev, rest = nil, 0
+            else
+                if prev and now >= muteUntil then
+                    local change = math.log(distance / prev)
+                    rest = math.abs(change) > 0.7 and 0 or rest * math.exp((lastTime - now) / 0.25) + change
+                    local step = 0
+                    if rest <= -0.139 then step, rest = 1, rest + 0.231
+                    elseif rest >= 0.139 then step, rest = -1, rest - 0.231 end
+                    if step ~= 0 then
+                        tab.targetScrollY = math.max(0, math.min(tab.maxScroll, tab.targetScrollY - step * 48))
+                        pending, lastAt = pending + step, now
+                    end
+                end
+                prev = distance
+            end
+            lastTime = now
+            task.wait()
+        end
+        if pending ~= 0 then mousescroll(-pending) end
+    end
+
+    function lib:CreateWindow(o)
+        window = slop:CreateWindow({ name = o.title, subtitle = o.subtitle, toggleKey = o.menuKey, size = Vector2.new(620, 450), showWelcome = false,
+            configuration = { autoSave = true, autoLoad = false, folderName = "SOLAR", fileName = "fisch" } })
+        _G.SOLAR_Window = window
+        if type(mousescroll) == "function" then task.spawn(wheelLoop, window) end
+        local win = {}
+        function win:Tab(tabName)
+            local tab = window:CreateTab({ name = tabName })
+            local tabApi = {}
+            function tabApi:Section(title) tab:CreateSection(title) return makeSection(tab) end
+            return tabApi
+        end
+        -- called by us: SlopUI's own autoLoad uses task.defer, which Matcha never runs
+        function win:Load() window:LoadConfiguration() end
+        return win
+    end
+
+    function lib:Notify(title, content, duration, kind)
+        window:Notify({ title = title, content = content, duration = duration, type = kind })
+    end
+
+    return lib
+end)()
 
 -- ==========================================
 -- SECTION 1: SYSTEM CONTROLLERS & THREAD TERMINATOR
@@ -89,11 +190,13 @@ TUNE = {
     spam = { CloseThreshold = 0.01, DerivativeGain = 0.55, EdgeBoundary = 0.1, NeutralDutyCycle = 0.5, PredictionStrength = 7.5, ProportionalGain = 0.42, Resilience = 0.0, VelocityDamping = 38 }
 }
 
+-- Instance offsets measured in live memory on 2026-12-12 (Fisch, Matcha 1.0.0).
+-- A Roblox update can move them.
 OFFSETS = {
-    FrameVisible               = 1453,
-    ScreenGuiEnabled           = 1220,
-    FramePositionX             = 1296,
-    FrameSizeX                 = 1328,
+    FrameVisible               = 0x345,
+    ScreenGuiEnabled           = 0x25C,
+    FramePositionX             = 0x2A8,
+    FrameSizeX                 = 0x2C8,
     GuiObjectRotation          = 392,
 }
 
@@ -351,21 +454,37 @@ local function toolNameLooksLikeRod(name)
     return false
 end
 
+local function isRodTool(tool)
+    return tool:FindFirstChild("rodClient") ~= nil or toolNameLooksLikeRod(tool.Name)
+end
+
 local function equipFishingRod()
     local player = game.Players.LocalPlayer
     local char = player and player.Character; if not char then return nil end
     local held = char:FindFirstChildOfClass("Tool")
-    if held and toolNameLooksLikeRod(held.Name) then return held end
-    local backpack = player:FindFirstChildOfClass("Backpack")
-    if not backpack then return nil end
+    if held and isRodTool(held) then return held end
+    -- Matcha has no Humanoid:EquipTool, so press the rod's hotbar number key.
+    local hotbar = getHotbarGui(); if not hotbar then return nil end
+    local backpack = player:FindFirstChildOfClass("Backpack"); if not backpack then return nil end
+    local rods = {}
     for _, tool in ipairs(backpack:GetChildren()) do
-        if tool:IsA("Tool") and toolNameLooksLikeRod(tool.Name) then
-            local humanoid = char:FindFirstChildOfClass("Humanoid")
-            if humanoid then
-                local ok = pcall(function() return humanoid:EquipTool(tool) end)
-                if ok then return tool end
+        if tool.ClassName == "Tool" and isRodTool(tool) then rods[#rods + 1] = tool.Name end
+    end
+    local slots = {}
+    for _, slot in ipairs(hotbar:GetChildren()) do
+        if slot.ClassName == "ImageButton" and slot.Name == "ItemTemplate" then slots[#slots + 1] = slot end
+    end
+    table.sort(slots, function(x, y) return x.AbsolutePosition.X < y.AbsolutePosition.X end)
+    for i, slot in ipairs(slots) do
+        local label = readGuiText(findChild(slot, "ItemName"))
+        for _, rod in ipairs(rods) do
+            -- the label carries mutations, e.g. "Menacing Spirit Onirifalx"
+            if i <= 9 and label:find(rod, 1, true) then
+                tapKey(0x30 + i, 80)
+                task.wait(0.35)
+                local tool = char:FindFirstChildOfClass("Tool")
+                return tool and isRodTool(tool) and tool or nil
             end
-            return nil
         end
     end
     return nil
@@ -385,10 +504,13 @@ end
 
 local function shakeButtonInst()
     local gui = getShakeGui(); if not gui then return nil end
-    local safe = findChild(gui, "safezone") or findDesc(gui, "safezone") or gui
-    local btn  = findChild(safe, "button")  or findDesc(safe, "button")
-    if not btn or not tostring(btn.ClassName):find("Button", 1, true) then return nil end
-    return isGuiVisible(btn) and btn or nil
+    local safe = findChild(gui, "safezone"); if not safe then return nil end
+    local ok, kids = pcall(function() return safe:GetChildren() end)
+    if not ok or not kids then return nil end
+    for _, c in ipairs(kids) do
+        if c.ClassName == "ImageButton" then return c end
+    end
+    return nil
 end
 
 local function shakeButtonVisible() return shakeButtonInst() ~= nil end
@@ -639,7 +761,6 @@ tapKey = function(vk, holdMs)
 end
 
 local function sendEnter() return tapKey(VK.Enter, 20) end
-local function activateUiNav() tapKey(VK.Backslash, 20) end
 
 local function holdMouse(force)
     if mouseHeld then return end
@@ -722,6 +843,19 @@ local AVAILABLE_TOTEMS = {
     "Blizzard Totem", "Frost Moon Totem", "Poseidon's Wrath Totem",
     "Zeus's Storm Totem", "Clear Cast Totem",
 }
+
+do
+    local player = getLP()
+    local backpack = player and player:FindFirstChildOfClass("Backpack")
+    local known = {}
+    for _, name in ipairs(AVAILABLE_TOTEMS) do known[name] = true end
+    for _, tool in ipairs(backpack and backpack:GetChildren() or {}) do
+        if tool.Name:find("Totem", 1, true) and not known[tool.Name] then
+            known[tool.Name] = true
+            AVAILABLE_TOTEMS[#AVAILABLE_TOTEMS + 1] = tool.Name
+        end
+    end
+end
 
 local HOTBAR_NUMBER_KEYS = {
     [1] = 0x31, [2] = 0x32, [3] = 0x33, [4] = 0x34, [5] = 0x35,
@@ -851,22 +985,12 @@ local function useAutoTotem(totemName)
         enableRobloxInput()
         local equippedTool = findTotemToolIn(getCharacterModel(), totemName)
         if not equippedTool and key and type(keypress) == "function" and type(keyrelease) == "function" then
-            if not tapKey(key, 150) then error("could not equip hotbar slot " .. tostring(slot)) end
+            if not tapKey(key, 150) then assert(false, "could not equip hotbar slot " .. tostring(slot)) end
             task.wait(0.45)
             equippedTool = findTotemToolIn(getCharacterModel(), totemName)
         end
         if not equippedTool then
-            local backpackTool = findTotemToolIn(getLP() and getLP():FindFirstChildOfClass("Backpack"), totemName)
-            local character = getCharacterModel()
-            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-            if backpackTool and humanoid then
-                humanoid:EquipTool(backpackTool)
-                task.wait(0.35)
-                equippedTool = findTotemToolIn(getCharacterModel(), totemName)
-            end
-        end
-        if not equippedTool then
-            error(totemName .. " did not equip" .. (slot and (" from slot " .. tostring(slot)) or ""))
+            assert(false, totemName .. " did not equip" .. (slot and (" from slot " .. tostring(slot)) or "; put it in the hotbar"))
         end
         mouse1press()
         task.wait(0.15)
@@ -1801,11 +1925,6 @@ startMacroCycle = function(preserveSuppression, adoptExistingMinigame)
     resetRhythmState(NoiseformRhythm)
     resetRhythmState(Lemonade)
     resetNoiseformState()
-    if not existingMinigame and not Macro.ActivatedUiNav then
-        activateUiNav()
-        Macro.ActivatedUiNav = true
-        task.wait(0.05)
-    end
     local nowMs = tick() * 1000
     Macro.powerPercent = ""
     Macro.progressPercent = ""
@@ -2399,8 +2518,7 @@ FastCatch = {
     suppressToggleCallback = false,
 }
 
-local win = Lib:CreateWindow({ title = "Fisch Automated", subtitle = "SOLAR v1.7", size = Vector2.new(500, 420), menuKey = "p", autoSave = true, rowLines = true })
-win:SetKeybindOverlay(true)
+local win = Lib:CreateWindow({ title = "Fisch Automated", subtitle = "SOLAR v1.7", size = Vector2.new(500, 420), menuKey = "p" })
 local mainTab = win:Tab("Main Options", "target")
 local mainSec = mainTab:Section("Fisch Controls", "Left", "Master macro settings")
 
@@ -2672,7 +2790,7 @@ FastCatch.clearRestoreState = function()
 end
 
 FastCatch.setToggleVisual = function(state)
-    task.defer(function()
+    task.spawn(function()
         if not FastCatch.toggle or FastCatch.toggle:Get() == state then return end
         if FastCatch then FastCatch.suppressToggleCallback = true end
         FastCatch.toggle:Set(state)
@@ -2864,7 +2982,7 @@ restoreInstaCatch = function(silent)
 end
 
 local function setInstaCatchToggleVisual(state)
-    task.defer(function()
+    task.spawn(function()
         if not instaCatchToggle or instaCatchToggle:Get() == state then return end
         InstaCatch.suppressToggleCallback = true
         instaCatchToggle:Set(state)
@@ -3149,7 +3267,7 @@ pcall(function()
     local signal = Players.PlayerAdded
     if signal then
         playerAddedConnection = signal:Connect(function()
-            task.defer(function()
+            task.spawn(function()
                 pcall(refreshPlayerDropdown)
             end)
         end)
@@ -3186,6 +3304,27 @@ task.spawn(function()
     end
 end)
 
+local placeChoices, placeByLabel = {}, {}
+for _, location in ipairs(WARP_LOCATIONS) do
+    local label = location.Name .. " (" .. location.Cat .. ")"
+    placeChoices[#placeChoices + 1] = label
+    placeByLabel[label] = location
+end
+
+local selectedPlaceLabel = placeChoices[1]
+playerTpSec:Dropdown("Place", {selectedPlaceLabel}, placeChoices, false, function(value)
+    selectedPlaceLabel = value[1]
+end, "Search surface, deep, and special locations", true)
+
+playerTpSec:Button("Teleport to Place", function()
+    local location = selectedPlaceLabel and placeByLabel[selectedPlaceLabel] or nil
+    if not location then
+        Lib:Notify("Place TP", "Select a valid place.", 3, "warning")
+        return
+    end
+    warpTo(location.Position)
+end)
+
 local waterSec = totemTab:Section("Walk on Water", "Left", "Locks a reusable height plane")
 
 waterSec:Slider("Height Offset", 2, 0.25, -2, 6, " studs", function(value)
@@ -3215,32 +3354,11 @@ waterSec:Button("Recapture Current Height", function()
     end
 end)
 
-local placeChoices, placeByLabel = {}, {}
-for _, location in ipairs(WARP_LOCATIONS) do
-    local label = location.Name .. " (" .. location.Cat .. ")"
-    placeChoices[#placeChoices + 1] = label
-    placeByLabel[label] = location
-end
-
-local selectedPlaceLabel = placeChoices[1]
-playerTpSec:Dropdown("Place", {selectedPlaceLabel}, placeChoices, false, function(value)
-    selectedPlaceLabel = value[1]
-end, "Search surface, deep, and special locations", true)
-
-playerTpSec:Button("Teleport to Place", function()
-    local location = selectedPlaceLabel and placeByLabel[selectedPlaceLabel] or nil
-    if not location then
-        Lib:Notify("Place TP", "Select a valid place.", 3, "warning")
-        return
-    end
-    warpTo(location.Position)
-end)
-
-win:AddSettingsTab("cog")
+win:Load()
 
 if type(setrobloxinput) == "function" then
     pcall(function() return setrobloxinput(true) end)
 end
 
 ROD = getHotbarRodName()
-print(string.format("[SOLAR Fisch] Successfully initialized with INS-ui. Detected Rod: %s", ROD ~= "" and ROD or "None"))
+print(string.format("[SOLAR Fisch] Successfully initialized with SlopUI. Detected Rod: %s", ROD ~= "" and ROD or "None"))
