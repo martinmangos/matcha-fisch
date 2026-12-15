@@ -3,9 +3,8 @@ local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
--- SlopUI behind the small window/tab/section API the rest of the script uses.
+-- SlopUI behind the small window/tab/section API the rest of the script uses. boru
 local Lib = (function()
-        --cp
     -- Matcha's loadstring drops the chunk's return value, so capture it in a global
     local source = game:HttpGet("https://raw.githubusercontent.com/TheToxicDog/SlopUI/main/SlopUI.lua")
     -- Drawing has no clipping: an open dropdown would paint its full height past the window bottom.
@@ -91,7 +90,7 @@ local Lib = (function()
         window = slop:CreateWindow({ name = o.title, subtitle = o.subtitle, toggleKey = o.menuKey, size = Vector2.new(620, 450), showWelcome = false,
             configuration = { autoSave = true, autoLoad = false, folderName = "SOLAR", fileName = "fisch" } })
         _G.SOLAR_Window = window
-        if type(mousescroll) == "function" then task.spawn(wheelLoop, window) end
+        if type(mousescroll) == "function" then task.spawn(function() wheelLoop(window) end) end
         local win = {}
         function win:Tab(tabName)
             local tab = window:CreateTab({ name = tabName })
@@ -3432,8 +3431,12 @@ end)
                     end
                 end
             end
+            -- the inventory repeats the hotbar items, so only look there when the hotbar has none
+            if #matches > 0 then break end
         end
-        if #matches == 1 then return matches[1], species end
+        local same = matches[1]
+        for _, text in ipairs(matches) do if text ~= same then same = nil end end
+        if same then return same, species end
         return nil, #matches .. " slots match " .. tool.Name .. ", none marked held. Hotbar: " .. table.concat(seen, ", ")
     end
 
@@ -3512,15 +3515,16 @@ end)
 
     local tab = win:Tab("Appraise")
     local section = tab:Section("Auto Appraise")
-    toggle = section:Toggle("Auto Appraise", false, function(state)
+    toggle = section:Toggle("Run Appraise", false, function(state)
         enabled, generation = state, generation + 1
         if state then
             rolls = 0
             enableRobloxInput()
             Lib:Notify("Appraise", "Hold the fish and put the cursor on the appraise option.", 5, "info")
-            task.spawn(run, generation)
+            local mine = generation
+            task.spawn(function() run(mine) end)
         end
-    end):AddKeybind("f4")
+    end):AddKeybind("f6")
     section:Slider("Appraise Interval", 0.35, 0.05, 0.1, 3, "s", function(value) interval = value end)
     section:Slider("Appraise Settle", 1.0, 0.1, 0.3, 5, "s", function(value) settle = value end)
     -- SlopUI hides an element taller than the view, so the list is split into short dropdowns.
