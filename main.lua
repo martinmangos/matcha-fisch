@@ -5,13 +5,18 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
 -- SlopUI behind the small window/tab/section API the rest of the script uses.
 local Lib = (function()
+        --cp
     -- Matcha's loadstring drops the chunk's return value, so capture it in a global
-    loadstring("_G.SOLAR_SlopUI = (function() " .. game:HttpGet("https://raw.githubusercontent.com/TheToxicDog/SlopUI/main/SlopUI.lua") .. "\nend)()")()
+    local source = game:HttpGet("https://raw.githubusercontent.com/TheToxicDog/SlopUI/main/SlopUI.lua")
+    -- Drawing has no clipping: an open dropdown would paint its full height past the window bottom.
+    source = source:gsub("Size = V2%(w, totalH%)", "Size = V2(w, math.min(totalH, clipBot - y))")
+    loadstring("_G.SOLAR_SlopUI = (function() " .. source .. "\nend)()")()
     local slop = _G.SOLAR_SlopUI
     if _G.SOLAR_Window then pcall(function() _G.SOLAR_Window:Destroy() end) end
 
     -- toggles that start something are never saved, so a reload stays idle
-    local SAVED_TOGGLES = { ["Auto Cast"] = true, ["Auto Shake"] = true, ["Auto Reel"] = true, ["Health Guard"] = true, ["Fast Insta Cycle"] = true }
+    local SAVED_TOGGLES = { ["Auto Cast"] = true, ["Auto Shake"] = true, ["Auto Reel"] = true, ["Health Guard"] = true, ["Fast Insta Cycle"] = true,
+        ["Giant"] = true, ["Big"] = true, ["Small"] = true, ["Tiny"] = true, ["Shiny"] = true, ["Sparkling"] = true, ["Glitched"] = true }
     local lib, window = {}, nil
 
     local function makeSection(tab)
@@ -31,9 +36,9 @@ local Lib = (function()
         function section:Slider(name, default, step, min, max, suffix, callback)
             tab:CreateSlider({ name = name, range = { min, max }, increment = step, currentValue = default, suffix = suffix, flag = name, callback = callback })
         end
-        function section:Dropdown(name, default, choices, _, callback)
-            local el = tab:CreateDropdown({ name = name, options = choices, currentOption = default[1],
-                flag = name ~= "Player" and name or nil, callback = function(value) callback({ value }) end })
+        function section:Dropdown(name, default, choices, multi, callback)
+            local el = tab:CreateDropdown({ name = name, options = choices, currentOption = default[1], multipleOptions = multi,
+                flag = name ~= "Player" and name or nil, callback = function(value) callback(multi and value or { value }) end })
             local row = {}
             function row:UpdateChoices(list) el:Refresh(list) end
             function row:Set(value) el:Set(value, true) end
@@ -3374,6 +3379,172 @@ waterSec:Button("Recapture Current Height", function()
         Lib:Notify("Walk on Water", "Character was not found.", 2, "warning")
     end
 end)
+
+-- Auto Appraise (ported from Shoobie-code/fisch): clicks wherever the cursor is until the held
+-- fish matches every selected filter. Its own function: the main chunk is near 200 locals.
+;(function()
+    local SIZES = { "Giant", "Big", "Small", "Tiny" }
+    local QUALITIES = { "Shiny", "Sparkling", "Glitched" }
+    local MUTATIONS = { "Albino", "Darkened", "Negative", "Glossy", "Bioluminescent", "Lunar", "Translucent",
+        "Electric", "Hexed", "Silver", "Entrenched", "Frozen", "Mosaic", "Scorched", "Amber", "Abyssal",
+        "Coral", "Decayed", "Poisoned", "Fossilized", "Vined", "Crimson", "Honey", "Midas", "Boreal",
+        "Fallen", "Greedy", "Spirit", "Mourned", "Mythical", "Shrouded", "Beached", "Paradise", "Tanned",
+        "Tropica", "Super-Tanned", "Petrified" }
+    -- UIStroke.Color; the hotbar/inventory slot of the held item has a white stroke. From the
+    -- source script, not measured on this build. Only needed when several slots share a name.
+    local STROKE_COLOR = 0xD0
+    local sizes, qualities, mutations = {}, {}, {}
+    local interval, settle = 0.35, 1.0
+    local enabled, generation, rolls = false, 0, 0
+
+    local function heldStroke(slot)
+        local address = instAddr(findChild(slot, "UIStroke"))
+        if not address then return false end
+        for i = 0, 2 do
+            local channel = readFloat(address + STROKE_COLOR + i * 4)
+            if not (channel >= 0.9 and channel <= 1.001) then return false end
+        end
+        return true
+    end
+
+    -- Label of the held fish ("Shiny Big Albino Salmon"), or nil plus the reason.
+    local function heldLabel()
+        local character = getCharacterModel()
+        local tool = character and character:FindFirstChildOfClass("Tool")
+        if not tool then return nil, "no fish in hand" end
+        local species = tool.Name:lower()
+        local backpack = findChild(getPlayerGui(), "backpack")
+        local inventory = backpack and findChild(backpack, "inventory")
+        local matches, seen = {}, {}
+        local containers = { findChild(backpack, "hotbar"), inventory and findChild(inventory, "itemContainer") }
+        for c = 1, 2 do
+            local container = containers[c]
+            for _, slot in ipairs(container and container:GetChildren() or {}) do
+                local item = findDesc(slot, "ItemName")
+                local ok, text = pcall(function() return item and item.Text end)
+                if ok and type(text) == "string" then
+                    text = text:gsub("<[^>]+>", "")
+                    local lower = text:lower()
+                    if c == 1 then seen[#seen + 1] = string.format("%q", text) end
+                    if lower == species or lower:sub(-#species - 1) == " " .. species then
+                        if heldStroke(slot) then return text, species end
+                        matches[#matches + 1] = text
+                    end
+                end
+            end
+        end
+        if #matches == 1 then return matches[1], species end
+        return nil, #matches .. " slots match " .. tool.Name .. ", none marked held. Hotbar: " .. table.concat(seen, ", ")
+    end
+
+    -- Pure: does label satisfy the filters? Size and mutation: any selected. Quality: all selected.
+    local function matchesFilters(label, species)
+        local words = (label:lower():sub(1, #label - #species)):gsub("\226\128\153", "'")
+        local size, quality, rest = nil, {}, {}
+        for word in words:gmatch("%S+") do
+            if word == "giant" or word == "big" or word == "small" or word == "tiny" then size = word
+            elseif word == "shiny" or word == "sparkling" or word == "glitched" then quality[word] = true
+            else rest[#rest + 1] = word end
+        end
+        if next(sizes) and not (size and sizes[size]) then return false end
+        for wanted in pairs(qualities) do if not quality[wanted] then return false end end
+        if next(mutations) then
+            local mutation = table.concat(rest, " ") .. " "
+            for wanted in pairs(mutations) do
+                if mutation:sub(1, #wanted + 1) == wanted .. " " then return true end
+            end
+            return false
+        end
+        return true
+    end
+
+    local function mouseOverMenu()
+        local w, mouse = _G.SOLAR_Window, getLP():GetMouse()
+        return w and w.visible and mouse.X >= w.x and mouse.X <= w.x + w.w and mouse.Y >= w.y and mouse.Y <= w.y + w.h
+    end
+
+    local toggle
+    local function stop(title, message)
+        enabled = false
+        if toggle then toggle:Set(false) end
+        if title then Lib:Notify(title, message, 8, title == "Got it" and "success" or "warning") end
+        if title then print("[Appraise] " .. title .. ": " .. message) end
+    end
+
+    local function run(mine)
+        local lastRolled, clickedAt, lastReason = nil, 0, nil
+        -- say why nothing is being clicked, once per change
+        local function waiting(reason)
+            if reason == lastReason then return end
+            lastReason = reason
+            Lib:Notify("Appraise", reason, 6, "warning")
+            print("[Appraise] waiting: " .. reason)
+        end
+        while enabled and mine == generation and not KILL do
+            local ok, err = pcall(function()
+                if Macro.cycleEnabled then return stop("Appraise", "Turn off Start Macroing first.") end
+                if not (next(sizes) or next(qualities) or next(mutations)) then
+                    return stop("Appraise", "Select at least one filter first.")
+                end
+                if type(isrbxactive) == "function" and not isrbxactive() then return waiting("Roblox window is not focused.") end
+                if mouseOverMenu() then return waiting("Cursor is over the menu (press P to hide it).") end
+                local label, species = heldLabel()
+                if not label then return waiting(species) end
+                if matchesFilters(label, species) then
+                    return stop("Got it", label .. " (" .. rolls .. " clicks)")
+                end
+                -- same text shortly after a click: the roll has not shown up yet
+                if label == lastRolled and os.clock() - clickedAt < settle then return end
+                lastRolled = label
+                print("[Appraise] click " .. (rolls + 1) .. ": " .. label)
+                mouse1press()
+                task.wait(0.05)
+                mouse1release()
+                clickedAt, rolls = os.clock(), rolls + 1
+            end)
+            if not ok then
+                pcall(mouse1release)
+                stop("Appraise", "Error: " .. tostring(err))
+            end
+            task.wait(interval)
+        end
+    end
+
+    local tab = win:Tab("Appraise")
+    local section = tab:Section("Auto Appraise")
+    toggle = section:Toggle("Auto Appraise", false, function(state)
+        enabled, generation = state, generation + 1
+        if state then
+            rolls = 0
+            enableRobloxInput()
+            Lib:Notify("Appraise", "Hold the fish and put the cursor on the appraise option.", 5, "info")
+            task.spawn(run, generation)
+        end
+    end):AddKeybind("f4")
+    section:Slider("Appraise Interval", 0.35, 0.05, 0.1, 3, "s", function(value) interval = value end)
+    section:Slider("Appraise Settle", 1.0, 0.1, 0.3, 5, "s", function(value) settle = value end)
+    -- SlopUI hides an element taller than the view, so the list is split into short dropdowns.
+    table.sort(MUTATIONS)
+    local picked = {}
+    local mutationSection = tab:Section("Mutations")
+    for first = 1, #MUTATIONS, 8 do
+        local chunk = { unpack(MUTATIONS, first, math.min(first + 7, #MUTATIONS)) }
+        local title = "Mutations " .. chunk[1] .. " - " .. chunk[#chunk]
+        mutationSection:Dropdown(title, {}, chunk, true, function(list)
+            picked[first] = list
+            mutations = {}
+            for _, names in pairs(picked) do
+                for _, name in ipairs(names) do mutations[name:lower()] = true end
+            end
+        end)
+    end
+    local filters = tab:Section("Size and Quality")
+    for _, group in ipairs({ { SIZES, function() return sizes end }, { QUALITIES, function() return qualities end } }) do
+        for _, name in ipairs(group[1]) do
+            filters:Toggle(name, false, function(state) group[2]()[name:lower()] = state or nil end)
+        end
+    end
+end)()
 
 win:Load()
 
