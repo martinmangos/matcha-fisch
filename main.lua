@@ -190,27 +190,27 @@ TUNE = {
     spam = { CloseThreshold = 0.01, DerivativeGain = 0.55, EdgeBoundary = 0.1, NeutralDutyCycle = 0.5, PredictionStrength = 7.5, ProportionalGain = 0.42, Resilience = 0.0, VelocityDamping = 38 }
 }
 
--- Instance offsets measured in live memory on 2026-12-12 (Fisch, Matcha 1.0.0).
--- A Roblox update can move them.
+-- Instance offsets measured in live memory (Fisch, Matcha 1.0.0). A Roblox update can move them.
+-- 2026-12-15: FrameSizeX and FramePositionX re-checked against AbsoluteSize/AbsolutePosition.
 OFFSETS = {
-    FrameVisible               = 0x345,
-    ScreenGuiEnabled           = 0x25C,
+    FrameVisible               = 0xF1C,
+    ScreenGuiEnabled           = 0x404,
     FramePositionX             = 0x2A8,
     FrameSizeX                 = 0x2C8,
-    GuiObjectRotation          = 392,
+    GuiObjectRotation          = 0xD0,
 }
 
--- Remote offsets: pulls a community-maintained offsets.hpp and overwrites any
--- default we can parse from it. This is a third-party domain we don't
--- control — if it's down or serving stale data, loadOffsetsFromUrl() just
--- leaves the built-in defaults untouched (never errors the script).
-local OFFSETS_URL = "https://offsets.imtheo.lol/offsets.hpp"
+-- Offset auto-update: every load pulls offsets.hpp and overwrites the defaults
+-- below. Third-party data: if it is down or unparsable the defaults stay, and a
+-- new Size/Position offset must match AbsoluteSize in live memory first.
+local OFFSETS_URL = "https://getvexor.fyi/offsets.hpp"
 
 local function parseOffset(source, namespace, field)
     local block = source:match("namespace%s+" .. namespace .. "%s*{(.-)\n%s*}")
     if not block then return nil end
-    local value = block:match(field .. "%s*=%s*(0x%x+)") or block:match(field .. "%s*=%s*(%d+)")
-    return value and tonumber(value) or nil
+    local value = block:match("%f[%w_]" .. field .. "%s*=%s*(0x%x+)") or block:match("%f[%w_]" .. field .. "%s*=%s*(%d+)")
+    value = value and tonumber(value) or nil
+    return (value and value > 0 and value < 0x2000) and value or nil
 end
 
 local function loadOffsetsFromUrl()
@@ -222,22 +222,43 @@ local function loadOffsetsFromUrl()
     end
 
     local parsed = {
-        FramePositionX   = parseOffset(body, "GuiObject", "Position"),
-        FrameSizeX       = parseOffset(body, "GuiObject", "Size"),
-        ScreenGuiEnabled = parseOffset(body, "GuiObject", "ScreenGui_Enabled"),
-        FrameVisible     = parseOffset(body, "GuiObject", "Visible"),
+        FramePositionX    = parseOffset(body, "GuiObject", "Position"),
+        FrameSizeX        = parseOffset(body, "GuiObject", "Size"),
+        GuiObjectRotation = parseOffset(body, "GuiObject", "Rotation"),
+        ScreenGuiEnabled  = parseOffset(body, "GuiObject", "ScreenGui_Enabled"),
+        FrameVisible      = parseOffset(body, "GuiObject", "Visible"),
     }
+
+    local function sizeMatches(offset)
+        local checked, good = 0, 0
+        for _, frame in ipairs(Players.LocalPlayer.PlayerGui:GetDescendants()) do
+            pcall(function()
+                if checked >= 100 or frame.ClassName ~= "Frame" or frame.Parent.ClassName ~= "Frame" then return end
+                local address, size, parentSize = tonumber(frame.Address), frame.AbsoluteSize, frame.Parent.AbsoluteSize
+                if size.X <= 0 then return end
+                checked = checked + 1
+                local expected = parentSize.X * memory_read("float", address + offset) + memory_read("int", address + offset + 4)
+                if math.abs(expected - size.X) <= 2 then good = good + 1 end
+            end)
+        end
+        return checked >= 10 and good >= checked * 0.8
+    end
+    local sizeChanged = parsed.FrameSizeX and parsed.FrameSizeX ~= OFFSETS.FrameSizeX
+    local positionChanged = parsed.FramePositionX and parsed.FramePositionX ~= OFFSETS.FramePositionX
+    if (sizeChanged or positionChanged) and not sizeMatches(parsed.FrameSizeX or OFFSETS.FrameSizeX) then
+        warn("[SOLAR] Remote Size/Position offsets failed the live check, keeping built-in defaults.")
+        parsed.FrameSizeX, parsed.FramePositionX = nil, nil
+    end
+
     local count = 0
     for key, value in pairs(parsed) do
-        if value then
-            OFFSETS[key] = value
-            count = count + 1
-        end
+        OFFSETS[key] = value
+        count = count + 1
     end
     if count > 0 then
-        print("[SOLAR] Loaded " .. count .. " offset(s) from " .. OFFSETS_URL)
+        print("[SOLAR] Loaded " .. count .. " offset(s) for " .. (body:match("Roblox Version%s*:%s*(version%-%x+)") or "unknown version"))
     else
-        warn("[SOLAR] Offsets fetched but none matched, using built-in defaults.")
+        warn("[SOLAR] No usable offsets at " .. OFFSETS_URL .. ", using built-in defaults.")
     end
 end
 pcall(loadOffsetsFromUrl)
@@ -258,7 +279,7 @@ local KNOWN_RODS = {
     "Gardenkeeper Rod", "Plaguereaver", "Lemonade Serenade", "Voyager Rod", "Vineweaver Rod", "Dreambreaker Rod",
     "Bellona's Waraxe", "Masterline Rod", "Requiem", "Splitbranch Twig", "MiguRod",
     "Lullaby", "Ruinous Oath", "Olympian Godbreaker", "Noiseform", "Hades' Soul-Scythe",
-    "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire",
+    "Hades Soul-Scythe", "Hades' Soul Scythe", "Duskwire", "Darkheart",
     "Bloomspire", "Bloomspire: Blooming Splendor"
 }
 
