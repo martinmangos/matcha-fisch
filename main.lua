@@ -3,7 +3,7 @@ local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
--- SlopUI behind the small window/tab/section API the rest of the script uses. boru
+-- SlopUI behind the small window/tab/section API the rest of the script uses.
 local Lib = (function()
     -- Matcha's loadstring drops the chunk's return value, so capture it in a global
     local source = game:HttpGet("https://raw.githubusercontent.com/TheToxicDog/SlopUI/main/SlopUI.lua")
@@ -37,7 +37,7 @@ local Lib = (function()
         end
         function section:Dropdown(name, default, choices, multi, callback)
             local el = tab:CreateDropdown({ name = name, options = choices, currentOption = default[1], multipleOptions = multi,
-                flag = name ~= "Player" and name or nil, callback = function(value) callback(multi and value or { value }) end })
+                flag = name ~= "Player" and not name:find("^Mutations ") and name or nil, callback = function(value) callback(multi and value or { value }) end })
             local row = {}
             function row:UpdateChoices(list) el:Refresh(list) end
             function row:Set(value) el:Set(value, true) end
@@ -3389,55 +3389,28 @@ end)
         "Coral", "Decayed", "Poisoned", "Fossilized", "Vined", "Crimson", "Honey", "Midas", "Boreal",
         "Fallen", "Greedy", "Spirit", "Mourned", "Mythical", "Shrouded", "Beached", "Paradise", "Tanned",
         "Tropica", "Super-Tanned", "Petrified" }
-    -- UIStroke.Color; the hotbar/inventory slot of the held item has a white stroke. From the
-    -- source script, not measured on this build. Only needed when several slots share a name.
-    local STROKE_COLOR = 0xD0
     local sizes, qualities, mutations = {}, {}, {}
-    local interval, settle = 0.35, 1.0
+    local interval, settle = 0.5, 1.5
     local enabled, generation, rolls = false, 0, 0
 
-    local function heldStroke(slot)
-        local address = instAddr(findChild(slot, "UIStroke"))
-        if not address then return false end
-        for i = 0, 2 do
-            local channel = readFloat(address + STROKE_COLOR + i * 4)
-            if not (channel >= 0.9 and channel <= 1.001) then return false end
-        end
-        return true
-    end
-
-    -- Label of the held fish ("Shiny Big Albino Salmon"), or nil plus the reason.
+    -- Label of the held fish ("Shiny Big Albino Salmon") and its weight text, read from the
+    -- "fishinfo" billboard over the fish. The hotbar GUI reads as empty in Matcha while appraising.
     local function heldLabel()
         local character = getCharacterModel()
         local tool = character and character:FindFirstChildOfClass("Tool")
         if not tool then return nil, "no fish in hand" end
-        local species = tool.Name:lower()
-        local backpack = findChild(getPlayerGui(), "backpack")
-        local inventory = backpack and findChild(backpack, "inventory")
-        local matches, seen = {}, {}
-        local containers = { findChild(backpack, "hotbar"), inventory and findChild(inventory, "itemContainer") }
-        for c = 1, 2 do
-            local container = containers[c]
-            for _, slot in ipairs(container and container:GetChildren() or {}) do
-                local item = findDesc(slot, "ItemName")
-                local ok, text = pcall(function() return item and item.Text end)
-                if ok and type(text) == "string" then
-                    text = text:gsub("<[^>]+>", "")
-                    local lower = text:lower()
-                    if c == 1 then seen[#seen + 1] = string.format("%q", text) end
-                    if lower == species or lower:sub(-#species - 1) == " " .. species then
-                        if heldStroke(slot) then return text, species end
-                        matches[#matches + 1] = text
-                    end
-                end
-            end
-            -- the inventory repeats the hotbar items, so only look there when the hotbar has none
-            if #matches > 0 then break end
+        local billboard = findChild(character, "fishinfo")
+        local name, weight, words = nil, nil, {}
+        for _, label in ipairs(billboard and billboard:GetDescendants() or {}) do
+            -- no ClassName test: Matcha reads an empty ClassName for the "_Name" label
+            local text = readGuiText(label):gsub("<[^>]+>", "")
+            if label.Name == "_Name" then name = text
+            elseif label.Name == "Weight" then weight = text
+            elseif label.Name ~= "Author" and label.Name ~= "Serial" and text ~= "" then words[#words + 1] = text end
         end
-        local same = matches[1]
-        for _, text in ipairs(matches) do if text ~= same then same = nil end end
-        if same then return same, species end
-        return nil, #matches .. " slots match " .. tool.Name .. ", none marked held. Hotbar: " .. table.concat(seen, ", ")
+        if not (name and name:find(tool.Name, 1, true) and weight) then return nil, "waiting for the fish info over " .. tool.Name end
+        words[#words + 1] = name
+        return table.concat(words, " "), tool.Name:lower(), weight
     end
 
     -- Pure: does label satisfy the filters? Size and mutation: any selected. Quality: all selected.
@@ -3452,9 +3425,9 @@ end)
         if next(sizes) and not (size and sizes[size]) then return false end
         for wanted in pairs(qualities) do if not quality[wanted] then return false end end
         if next(mutations) then
-            local mutation = table.concat(rest, " ") .. " "
+            local mutation = " " .. table.concat(rest, " ") .. " "
             for wanted in pairs(mutations) do
-                if mutation:sub(1, #wanted + 1) == wanted .. " " then return true end
+                if mutation:find(" " .. wanted .. " ", 1, true) then return true end
             end
             return false
         end
@@ -3475,7 +3448,7 @@ end)
     end
 
     local function run(mine)
-        local lastRolled, clickedAt, lastReason = nil, 0, nil
+        local lastRolled, clickedAt, lastReason, pending = nil, 0, nil, nil
         -- say why nothing is being clicked, once per change
         local function waiting(reason)
             if reason == lastReason then return end
@@ -3491,14 +3464,17 @@ end)
                 end
                 if type(isrbxactive) == "function" and not isrbxactive() then return waiting("Roblox window is not focused.") end
                 if mouseOverMenu() then return waiting("Cursor is over the menu (press P to hide it).") end
-                local label, species = heldLabel()
+                local label, species, weight = heldLabel()
                 if not label then return waiting(species) end
                 if matchesFilters(label, species) then
                     return stop("Got it", label .. " (" .. rolls .. " clicks)")
                 end
-                -- same text shortly after a click: the roll has not shown up yet
-                if label == lastRolled and os.clock() - clickedAt < settle then return end
-                lastRolled = label
+                -- click only on a reading seen twice: a half-built billboard must not roll past a hit
+                local roll = label .. " " .. weight
+                if roll ~= pending then pending = roll return end
+                -- same fish and weight shortly after a click: the roll has not shown up yet
+                if roll == lastRolled and os.clock() - clickedAt < settle then return end
+                lastRolled = roll
                 print("[Appraise] click " .. (rolls + 1) .. ": " .. label)
                 mouse1press()
                 task.wait(0.05)
@@ -3520,13 +3496,19 @@ end)
         if state then
             rolls = 0
             enableRobloxInput()
-            Lib:Notify("Appraise", "Hold the fish and put the cursor on the appraise option.", 5, "info")
+            local wanted = {}
+            for _, set in ipairs({ mutations, sizes, qualities }) do
+                for name in pairs(set) do wanted[#wanted + 1] = name end
+            end
+            local filterText = "Filters: " .. (#wanted > 0 and table.concat(wanted, ", ") or "none")
+            print("[Appraise] " .. filterText)
+            Lib:Notify("Appraise", filterText .. ". Hold the fish, cursor on the appraise option.", 5, "info")
             local mine = generation
             task.spawn(function() run(mine) end)
         end
     end):AddKeybind("f6")
-    section:Slider("Appraise Interval", 0.35, 0.05, 0.1, 3, "s", function(value) interval = value end)
-    section:Slider("Appraise Settle", 1.0, 0.1, 0.3, 5, "s", function(value) settle = value end)
+    section:Slider("Appraise Interval", 0.5, 0.05, 0.35, 3, "s", function(value) interval = math.max(0.35, value) end)
+    section:Slider("Appraise Settle", 1.5, 0.1, 1.0, 5, "s", function(value) settle = math.max(1.0, value) end)
     -- SlopUI hides an element taller than the view, so the list is split into short dropdowns.
     table.sort(MUTATIONS)
     local picked = {}
