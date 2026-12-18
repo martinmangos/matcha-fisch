@@ -12,16 +12,61 @@ local Lib = (function()
     loadstring("_G.SOLAR_SlopUI = (function() " .. source .. "\nend)()")()
     local slop = _G.SOLAR_SlopUI
     if _G.SOLAR_Window then pcall(function() _G.SOLAR_Window:Destroy() end) end
+    _G.__mcp_session = nil -- a reload leaves MCP Support off, like the toggle's default
 
     -- toggles that start something are never saved, so a reload stays idle
     local SAVED_TOGGLES = { ["Auto Cast"] = true, ["Auto Shake"] = true, ["Auto Reel"] = true, ["Health Guard"] = true, ["Fast Insta Cycle"] = true,
         ["Giant"] = true, ["Big"] = true, ["Small"] = true, ["Tiny"] = true, ["Shiny"] = true, ["Sparkling"] = true, ["Glitched"] = true }
     local lib, window = {}, nil
 
+    -- Every control is registered by name so _G.SOLAR_API can drive the whole UI from outside.
+    local controls, order = {}, {}
+    local function reg(name, kind, el, callback)
+        local key, n = name, 2
+        while controls[key] do key, n = name .. "#" .. n, n + 1 end
+        controls[key] = { kind = kind, el = el, callback = callback }
+        order[#order + 1] = key
+    end
+    local function valueText(c)
+        if c.kind == "button" then return "" end
+        local ok, v = pcall(function() return c.el:Get() end)
+        if not ok then return "?" end
+        return type(v) == "table" and table.concat(v, ",") or tostring(v)
+    end
+    _G.SOLAR_API = {
+        list = function(filter)
+            local out = {}
+            for _, key in ipairs(order) do
+                if not filter or key:lower():find(filter:lower(), 1, true) then
+                    out[#out + 1] = key .. " [" .. controls[key].kind .. "] " .. valueText(controls[key])
+                end
+            end
+            return table.concat(out, "\n")
+        end,
+        get = function(name) return controls[name] and valueText(controls[name]) end,
+        options = function(name)
+            local c = controls[name]
+            return c and c.kind == "dropdown" and table.concat(c.el.options, " | ") or nil
+        end,
+        set = function(name, value)
+            local c = controls[name]
+            if not c or c.kind == "button" then return false, "no such control: " .. tostring(name) end
+            local ok, err = pcall(function() c.el:Set(value) end)
+            return ok, ok and valueText(c) or tostring(err)
+        end,
+        press = function(name)
+            local c = controls[name]
+            if not c or c.kind ~= "button" then return false, "no such button: " .. tostring(name) end
+            task.spawn(function() pcall(c.callback) end)
+            return true
+        end,
+    }
+
     local function makeSection(tab)
         local section = {}
         function section:Toggle(name, default, callback)
             local el = tab:CreateToggle({ name = name, currentValue = default, flag = SAVED_TOGGLES[name] and name or nil, callback = callback })
+            reg(name, "toggle", el, callback)
             local row = {}
             function row:Get() return el.CurrentValue end
             function row:Set(value) el.CurrentValue = value and true or false end -- visual only
@@ -33,17 +78,18 @@ local Lib = (function()
             return row
         end
         function section:Slider(name, default, step, min, max, suffix, callback)
-            tab:CreateSlider({ name = name, range = { min, max }, increment = step, currentValue = default, suffix = suffix, flag = name, callback = callback })
+            reg(name, "slider", tab:CreateSlider({ name = name, range = { min, max }, increment = step, currentValue = default, suffix = suffix, flag = name, callback = callback }), callback)
         end
         function section:Dropdown(name, default, choices, multi, callback)
             local el = tab:CreateDropdown({ name = name, options = choices, currentOption = default[1], multipleOptions = multi,
                 flag = name ~= "Player" and not name:find("^Mutations ") and name or nil, callback = function(value) callback(multi and value or { value }) end })
+            reg(name, "dropdown", el, callback)
             local row = {}
             function row:UpdateChoices(list) el:Refresh(list) end
             function row:Set(value) el:Set(value, true) end
             return row
         end
-        function section:Button(name, callback) tab:CreateButton({ name = name, callback = callback }) end
+        function section:Button(name, callback) reg(name, "button", tab:CreateButton({ name = name, callback = callback }), callback) end
         return section
     end
 
@@ -51,7 +97,7 @@ local Lib = (function()
     -- send the steps back once the wheel rests. Method from panikew/astral_lib.
     -- shortcut: no wheel in first person or at max zoom; drag the scrollbar or use PageUp/PageDown.
     local function wheelLoop(win)
-        local camera, player = workspace.CurrentCamera, game:GetService("Players").LocalPlayer
+        local player = game:GetService("Players").LocalPlayer
         local mouse = player:GetMouse()
         local prev, rest, pending, lastAt, muteUntil, lastTime = nil, 0, 0, 0, 0, os.clock()
         while not win.destroyed do
@@ -63,7 +109,12 @@ local Lib = (function()
                 pending, rest, muteUntil = 0, 0, now + 0.35
             end
             local head = over and player.Character and player.Character:FindFirstChild("Head")
-            local distance = head and (camera.Position - head.Position).Magnitude
+            -- the camera is re-read every pass: Roblox replaces it on respawn, and a stale one killed this thread
+            local distance
+            if head then
+                local okD, d = pcall(function() return (workspace.CurrentCamera.Position - head.Position).Magnitude end)
+                if okD then distance = d end
+            end
             if not distance or distance < 1.5 then
                 prev, rest = nil, 0
             else
@@ -150,7 +201,6 @@ MAIN = {
     fast_catch_enabled = false, fast_catch_power = 1.2, fast_catch_threshold = 99.4, fast_catch_grace_ms = 300,
     fast_catch_suppress_ms = 900, fast_catch_recast_delay_ms = 250,
     requiem_rhythm_ms = 450,
-    noiseform_rhythm_ms = 500,
     lemonade_rhythm_ms = 500,
 }
 
@@ -182,7 +232,7 @@ TUNE = {
         CenterPulsePeriodS = 0.032, CenterPulseHoldS = 0.012, CenterReleaseBlipS = 0.012, CenterWeakPeriodS = 0.032, CenterWeakHoldS = 0.008,
         OnThreshold = 7.0, UsePrediction = true, FishPredT = 0.165, BarPredT = 0.028, RightMoveLeadT = 0.085,
         FishVelAlpha = 0.82, BarVelAlpha = 0.78, PositionAlpha = 0.9, ControlAlpha = 0.94,
-        InputReadyMs = 0, TickMs = 10
+        InputReadyMs = 0, TickMs = 20
     },
     hybrid = {
         EdgeBoundary = 0.1, CloseThreshold = 0.0055, PredictionStrength = 13.0, Resilience = 0.0, EnableHardCorrection = true,
@@ -295,7 +345,6 @@ local Lullaby = { inside = { false, false, false }, lastClickAt = 0 }
 local Migu = { wasVisible = false, fired = false, fireAt = 0 }
 local Split = { lastClickAt = 0 }
 local Requiem = { holding = false, phaseUntil = 0, active = false }
-local NoiseformRhythm = { holding = false, phaseUntil = 0 }
 local Lemonade = { holding = false, phaseUntil = 0 }
 local Noiseform = {
     bar = nil, baseline = {}, baselineUntil = 0, nextScanAt = 0,
@@ -484,10 +533,14 @@ local function isRodTool(tool)
 end
 
 local function equipFishingRod()
-    local player = game.Players.LocalPlayer
+    local player = getLP()
     local char = player and player.Character; if not char then return nil end
     local held = char:FindFirstChildOfClass("Tool")
     if held and isRodTool(held) then return held end
+    -- A failed search walks the hotbar and sorts it through the native bridge; the 10 ms macro tick
+    -- must not repeat that, so a failure backs off for a second.
+    if os.clock() < (Macro.equipRetryAt or 0) then return nil end
+    Macro.equipRetryAt = os.clock() + 1
     -- Matcha has no Humanoid:EquipTool, so press the rod's hotbar number key.
     local hotbar = getHotbarGui(); if not hotbar then return nil end
     local backpack = player:FindFirstChildOfClass("Backpack"); if not backpack then return nil end
@@ -508,7 +561,8 @@ local function equipFishingRod()
                 tapKey(0x30 + i, 80)
                 task.wait(0.35)
                 local tool = char:FindFirstChildOfClass("Tool")
-                return tool and isRodTool(tool) and tool or nil
+                if tool and isRodTool(tool) then Macro.equipRetryAt = 0 return tool end
+                return nil
             end
         end
     end
@@ -576,13 +630,20 @@ local function reelGuiVisible(reel)
 end
 
 local function getReelProgressContext()
-    local reel = getReelGui(); if not reel then return nil end
+    local reel = getReelGui(); if not reel then Macro.progressCtx = nil return nil end
+    -- Four FindFirstChild calls per tick hit the native bridge 50-100 times a second; reuse the
+    -- result and re-verify it twice a second.
+    local cached, nowMs = Macro.progressCtx, tick() * 1000
+    if cached and nowMs - Macro.progressCtxAt < 500 then return cached end
+    Macro.progressCtx = nil
     local controlBar = Macro.reelBar
     if not isDescendantOf(controlBar, reel) then controlBar = findChild(reel, "bar") end
     if not controlBar then return nil end
     local progressFrame = findChild(controlBar, "progress"); if not progressFrame then return nil end
     local progressBar   = findChild(progressFrame, "bar");   if not progressBar then return nil end
-    return { reel = reel, controlBar = controlBar, progressBar = progressBar }
+    Macro.progressCtx = { reel = reel, controlBar = controlBar, progressBar = progressBar }
+    Macro.progressCtxAt = nowMs
+    return Macro.progressCtx
 end
 
 local function readProgressBarPercent(frame) local x = readFrameSize(frame); if x ~= x or x < -0.05 or x > 1.5 then return nil end return math.max(0.0, math.min(100.0, x * 100.0)) end
@@ -1788,7 +1849,6 @@ local REQUIEM_MAX_PHASE_MS = 900
 -- bar edge; inside that the rhythm above does the steering itself.
 local REQUIEM_EXIT_MARGIN = 0.88
 local REQUIEM_ENTER_MARGIN = 0.70
-local NOISEFORM_MAX_PHASE_MS = 950
 local BLOOMING_SPLENDOR_FINISH_THRESHOLD = 100.0
 local BLOOMING_SPLENDOR_FINISH_GRACE_MS = 3200
 local BLOOMING_SPLENDOR_SUPPRESS_MS = 4500
@@ -1917,10 +1977,6 @@ local function handleRequiemReel(ctx)
     runMetronomeReel(ctx, Requiem, MAIN.requiem_rhythm_ms, REQUIEM_MAX_PHASE_MS)
 end
 
-local function handleNoiseformReel(ctx)
-    runMetronomeReel(ctx, NoiseformRhythm, MAIN.noiseform_rhythm_ms, NOISEFORM_MAX_PHASE_MS)
-end
-
 local function resolveCastThreshold()
     local mode = MAIN.cast_mode
     if mode == "perfect" then return 100.0
@@ -1947,7 +2003,6 @@ startMacroCycle = function(preserveSuppression, adoptExistingMinigame)
     Pinion.noteCounted = false
     Pinion.resonanceActive = false
     resetRhythmState(Requiem)
-    resetRhythmState(NoiseformRhythm)
     resetRhythmState(Lemonade)
     resetNoiseformState()
     local nowMs = tick() * 1000
@@ -2007,14 +2062,13 @@ stopMacroCycle = function(nextPhase)
     Macro.lastShakedAt = 0
     Macro.hadMetricsLastTick = false
     resetRhythmState(Requiem)
-    resetRhythmState(NoiseformRhythm)
     resetRhythmState(Lemonade)
     resetNoiseformState()
     clearMacroPhaseCache()
     Macro.phase = nextPhase or "OFF"
 end
 
-clearMacroPhaseCache = function() Macro.reelBar, Macro.fishInst, Macro.playerbar = nil, nil, nil end
+clearMacroPhaseCache = function() Macro.reelBar, Macro.fishInst, Macro.playerbar, Macro.progressCtx = nil, nil, nil, nil end
 
 local function finishMinigame(caught, suppressMs, cycleDelayMs)
     if not Macro.outcomeResolved then
@@ -2216,7 +2270,6 @@ Phases = {
             if MAIN.auto_reel_enabled then
                 if ROD_KIND == "lullaby" then handleLullaby() return end
                 if ROD_KIND == "requiem" then handleRequiemReel(ctx) return end
-                if ROD_KIND == "noiseform" then handleNoiseformReel(ctx) return end
                 -- Lemonade Serenade carga mientras la barra va a la derecha y dispara
                 -- floor(currentCharge) gotas al soltar. Con el PID normal la carga nunca
                 -- llega a 1 y el rod no dispara ni una gota, por eso necesita fases largas.
@@ -2342,7 +2395,7 @@ local function healthSafeToFish()
     local hum = findChild(char, "Humanoid") or char:FindFirstChildOfClass("Humanoid"); if not hum then return true end
     local okH, health = pcall(function() return hum.Health end)
     local okM, maxHealth = pcall(function() return hum.MaxHealth end)
-    if not (okH and okM) or maxHealth <= 0 then return true end
+    if not (okH and okM) or type(health) ~= "number" or type(maxHealth) ~= "number" or maxHealth <= 0 then return true end
     local pct = (health / maxHealth) * 100
     if pct <= MAIN.health_threshold then
         if not Macro.lowHealthNotified then
@@ -2485,8 +2538,10 @@ end
 
 -- Method 2 controls the reel once per Heartbeat. Casting, perfect-charge,
 -- shaking, and every non-reel phase stay on the normal macro loop.
+-- Capped at 20 ms: an uncapped Heartbeat fires every frame (240+ Hz with an unlocked FPS) and floods Matcha's native bridge.
 macroHeartbeatConnection = RunService.Heartbeat:Connect(function()
-    if MAIN.tracker_mode == "spam" and Macro.phase == "FISHING" then
+    if MAIN.tracker_mode == "spam" and Macro.phase == "FISHING" and os.clock() - (Macro.hbAt or 0) >= 0.02 then
+        Macro.hbAt = os.clock()
         runMacroTickProtected()
     end
 end)
@@ -2497,7 +2552,24 @@ task.spawn(function()
         if mode ~= "spam" or Macro.phase ~= "FISHING" then
             runMacroTickProtected()
         end
-        task.wait(((mode == "predict") and (TUNE.predict.TickMs or 10) or 10) / 1000)
+        -- Every tick costs ~15-25 native bridge calls, and the bridge stalls when hammered at 100 Hz.
+        -- Only the phases that need fast input run at TickMs; waiting phases only watch for the next one.
+        local phase = Macro.phase
+        -- Breadcrumb for crashes: if Matcha dies, solar_trace.txt holds the last phase and time it saw.
+        if type(writefile) == "function" and os.clock() - (Macro.traceAt or 0) >= 1 then
+            if not Macro.traceKept then
+                -- a reload must not erase the line written just before a crash
+                Macro.traceKept = true
+                pcall(function() if isfile("solar_trace.txt") then writefile("solar_trace_prev.txt", readfile("solar_trace.txt")) end end)
+            end
+            Macro.traceAt = os.clock()
+            pcall(writefile, "solar_trace.txt", string.format("phase=%s mode=%s caught=%d lost=%d clock=%.1f", tostring(phase), tostring(mode), Macro.fishCaughtCount, Macro.fishLostCount, os.clock()))
+        end
+        local hot = phase == "FISHING" or phase == "TRANQUILITY" or phase == "CASTING"
+            or (phase == "SHAKE" and MAIN.auto_shake_enabled)
+        local interval = hot and ((mode == "predict") and (TUNE.predict.TickMs or 20) or 20) / 1000
+            or ((phase == "OFF" and not Macro.cycleEnabled) and 0.1 or 0.04)
+        task.wait(interval)
     end
 end)
 
@@ -2639,12 +2711,6 @@ mainSec:Slider("Requiem Rhythm", 450, 25, 150, 800, "ms", function(value)
     MAIN.requiem_rhythm_ms = value
 end)
 
--- Noiseform is much less tolerant of irregular click timing than the normal
--- controller, so its safer default starts at 120 BPM.
-mainSec:Slider("Noiseform Rhythm", 500, 25, 200, 800, "ms", function(value)
-    MAIN.noiseform_rhythm_ms = value
-end)
-
 -- Minimo por fase = cuanto se mantiene el click cargando. A DropsPerSecond 2-3,
 -- 500ms ~ 1 gota por ciclo y 1000ms ~ 2-3. Subir suma gotas por disparo pero
 -- achica mas la barra mientras cargas; bajar de ~350ms no dispara ninguna.
@@ -2666,13 +2732,15 @@ end)
 do
 local instaSec = mainTab:Section("Insta Catch", "Right", "GC speed and fast-cycle settings")
 
-local savedInstaWarm = type(_G.SOLAR_InstaCatchWarm) == "table" and _G.SOLAR_InstaCatchWarm or nil
+-- The warm cache holds raw addresses from an earlier getgc scan. It is not carried across script reloads
+-- and expires after 90 s, because applygc on stale addresses writes into freed memory.
 InstaCatch = {
     cache = nil,
     originals = nil,
-    warmCache = savedInstaWarm and savedInstaWarm.cache or nil,
-    warmOriginals = savedInstaWarm and savedInstaWarm.originals or nil,
-    warmGroups = savedInstaWarm and savedInstaWarm.groups or nil,
+    warmCache = nil,
+    warmOriginals = nil,
+    warmGroups = nil,
+    warmAt = 0,
     active = false,
     activationPending = false,
     activationGeneration = 0,
@@ -2718,12 +2786,11 @@ local INSTA_CATCH_KEYS = { "progressefficiency", "progressLossMultiplier" }
 
 local function saveInstaCatchWarmState(cache, originals, groups)
     InstaCatch.warmCache, InstaCatch.warmOriginals, InstaCatch.warmGroups = cache, originals, groups
-    _G.SOLAR_InstaCatchWarm = { cache = cache, originals = originals, groups = groups }
+    InstaCatch.warmAt = os.clock()
 end
 
 local function clearInstaCatchWarmState()
     InstaCatch.warmCache, InstaCatch.warmOriginals, InstaCatch.warmGroups = nil, nil, nil
-    _G.SOLAR_InstaCatchWarm = nil
 end
 
 local function clearInstaCatchRestoreState()
@@ -3048,7 +3115,7 @@ local function activateInstaCatchAsync()
     task.spawn(function()
         local cache, originals = InstaCatch.warmCache, InstaCatch.warmOriginals
         local scanError
-        if cache and originals then
+        if cache and originals and os.clock() - InstaCatch.warmAt < 90 then
             if finishInstaCatchActivation(cache, originals, generation, InstaCatch.warmGroups) then return end
             clearInstaCatchWarmState()
             if not instaCatchActivationWanted(generation) then
@@ -3531,6 +3598,33 @@ end)
         end
     end
 end)()
+
+-- MCP Support: off by default and never saved. Off means no request ever leaves for 127.0.0.1.
+do
+    local row
+    row = win:Tab("MCP"):Section("MCP Support"):Toggle("MCP Support", false, function(state)
+        if not state then _G.__mcp_session = nil return end
+        local source
+        for _, path in ipairs({ "client.lua", "matcha-mcp/client.lua" }) do
+            local okF, text = pcall(function() return isfile(path) and readfile(path) end)
+            if okF and type(text) == "string" and #text > 0 then source = text break end
+        end
+        local started = false
+        if source then
+            started = pcall(function() loadstring(source)() end)
+        end
+        if started then
+            Lib:Notify("MCP Support", "Client running. Turn this off to stop it.", 4, "success")
+        else
+            row:Set(false)
+            Lib:Notify("MCP Support", source and "client.lua failed to start." or "client.lua not found in the Matcha workspace.", 5, "warning")
+        end
+    end)
+end
+
+_G.SOLAR_API.status = function()
+    return { phase = Macro.phase, macroEnabled = Macro.cycleEnabled, rod = ROD, autoShake = MAIN.auto_shake_enabled, autoReel = MAIN.auto_reel_enabled }
+end
 
 win:Load()
 
