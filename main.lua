@@ -702,7 +702,8 @@ end
 
 local function reelMetricsSane(ctx)
     if not ctx or not ctx.fish or not ctx.playerbar then return false end
-    if not isGuiVisible(ctx.fish) or not isGuiVisible(ctx.playerbar) then return false end
+    -- No isGuiVisible here: Matcha has no Visible property and neither known offset holds it on
+    -- version-c1f9d027352b4852 (the fish reads 0 while on screen), which blocked every reel input.
     local fw = readFrameSize(ctx.fish)
     local fc = (readFramePos(ctx.fish)) + fw / 2.0
     local bc = (readFramePos(ctx.playerbar))
@@ -2519,6 +2520,8 @@ local function runMacroTickProtected()
     else
         Macro.tickErrorStreak = Macro.tickErrorStreak + 1
         warn("[SOLAR tick]", err)
+        -- kept in the workspace because the Matcha console cannot be read over MCP
+        pcall(writefile, "solar_err.txt", tostring(Macro.phase) .. " " .. tostring(err))
         if Macro.tickErrorStreak >= 5 then
             pcall(function()
                 local nowMs = tick() * 1000
@@ -3197,6 +3200,133 @@ instaCatchToggle = instaSec:Toggle("Insta Catch", false, function(state)
     end
 end)
 instaCatchToggle:AddKeybind("f4", "Toggle")
+end
+
+do
+local spearSec = mainTab:Section("Spearfishing", "Right", "Spear minigame")
+local autoStab, instaStab, generation = false, false, 0
+local nextRight, boosted = false, false
+local followFish, followRun, lastStabAt = false, 0, 0
+
+local function nearestRoamingFish(root)
+    local active = workspace:FindFirstChild("active")
+    local folder = active and active:FindFirstChild("roamingFish")
+    local best, bestDistance = nil, 150 -- farther fish belong to another zone
+    for _, part in ipairs(folder and folder:GetDescendants() or {}) do
+        if part.Name == "Hitbox" and part:GetAttribute("UID") then
+            local distance = (part.Position - root.Position).Magnitude
+            if distance < bestDistance then best, bestDistance = part, distance end
+        end
+    end
+    return best
+end
+
+local function heldSpear(character)
+    for _, tool in ipairs(character and character:GetChildren() or {}) do
+        if tool.ClassName == "Tool" and tool:FindFirstChild("spearClient") then return tool end
+    end
+end
+
+-- Its own loop: it has to hold you in the air every frame, clicking or not, focused or not.
+-- With no fish left it keeps the last spot; unequipping the spear releases you.
+local function followLoop(mine)
+    local anchor, nextScanAt = nil, 0
+    while mine == followRun and not KILL do
+        local character = getCharacterModel()
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if root and heldSpear(character) then
+            local gui = game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui")
+            if os.clock() >= nextScanAt and not (gui and gui:FindFirstChild("stab")) then
+                nextScanAt = os.clock() + 0.1
+                local fish = nearestRoamingFish(root)
+                if fish then anchor = fish.Position + Vector3.new(0, 0, 3) end
+            end
+            if anchor and (root.Position - anchor).Magnitude > 200 then anchor = nil end -- you teleported away
+            if anchor then
+                root.Position = anchor
+                root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+            end
+            task.wait()
+        else
+            anchor = nil
+            task.wait(0.2)
+        end
+    end
+end
+
+local function stabClick(right)
+    if not right then clickOnce() return end
+    if type(mouse2click) == "function" then pcall(mouse2click)
+    elseif type(mouse2press) == "function" and type(mouse2release) == "function" then
+        pcall(mouse2press)
+        task.wait(0.02)
+        pcall(mouse2release)
+    end
+end
+
+local function spearStep()
+    local player = game:GetService("Players").LocalPlayer
+    local gui = player and player:FindFirstChild("PlayerGui")
+    if not gui then return 0.5 end
+    local character = getCharacterModel()
+    if gui:FindFirstChild("stab") then
+        -- BaseClickGain lives on the per-minigame object, so it is patched again for every fish
+        if instaStab and not boosted and type(setgc) == "function" then
+            local ok, changed = pcall(setgc, "BaseClickGain", 1000)
+            boosted = ok and (tonumber(changed) or 0) > 0
+        end
+        if not autoStab then return 0.1 end
+        -- the game expects left, right, left...; a wrong side does not advance, so it resyncs itself
+        stabClick(nextRight)
+        nextRight = not nextRight
+        return 0.06
+    end
+    nextRight, boosted = false, false
+    if not autoStab then return 0.1 end
+    if heldSpear(character) then
+        if os.clock() - lastStabAt >= 1.5 then
+            lastStabAt = os.clock()
+            clickOnce() -- stabs the nearest fish in range
+        end
+        return 0.1
+    end
+    return 0.5
+end
+
+local function restartSpearLoop()
+    generation = generation + 1
+    if not (autoStab or instaStab) then return end
+    enableRobloxInput()
+    local mine = generation
+    task.spawn(function()
+        while mine == generation and not KILL do
+            local delaySec = 0.3
+            if robloxActive() and not Macro.cycleEnabled then delaySec = spearStep() end
+            task.wait(delaySec)
+        end
+    end)
+end
+
+spearSec:Toggle("Auto Spear", false, function(state)
+    autoStab = state
+    restartSpearLoop()
+end):AddKeybind("f7", "Toggle")
+
+spearSec:Toggle("Follow Flying Fish", false, function(state)
+    followFish, followRun = state, followRun + 1
+    if state then
+        local mine = followRun
+        task.spawn(function() followLoop(mine) end)
+    end
+end)
+
+spearSec:Toggle("Insta Spear", false, function(state)
+    instaStab, boosted = state, false
+    if state and type(setgc) ~= "function" then
+        Lib:Notify("Warning", "setgc is required for Insta Spear.", 3, "warning")
+    end
+    restartSpearLoop()
+end)
 end
 
 local totemTab = win:Tab("Totems & TP", "map-pin")
